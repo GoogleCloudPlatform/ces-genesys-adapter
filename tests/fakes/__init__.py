@@ -12,22 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared wire-level fakes, clock, and telemetry capture."""
+"""Shared wire-level fakes, clock, telemetry capture, and test harness."""
 
 from tests.fakes.ces_server import CesScript
 from tests.fakes.ces_server import FakeCesConnection
 from tests.fakes.ces_server import FakeCesServer
 from tests.fakes.clock import FakeClock
 from tests.fakes.genesys_peer import FakeGenesysSocket
+from tests.fakes.harness import AdapterTestHarness
+from tests.fakes.harness import ANY
+from tests.fakes.harness import Checkpoint
+from tests.fakes.harness import HarnessConfig
+from tests.fakes.harness import StepContract
 from tests.fakes.telemetry import CapturedEvent
 from tests.fakes.telemetry import LogCapture
 
 __all__ = [
+    "ANY",
+    "AdapterTestHarness",
     "CapturedEvent",
     "CesScript",
+    "Checkpoint",
     "FakeCesConnection",
     "FakeCesServer",
     "FakeClock",
     "FakeGenesysSocket",
+    "HarnessConfig",
     "LogCapture",
+    "StepContract",
 ]

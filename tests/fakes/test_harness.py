@@ -15,9 +15,11 @@
 """Virtual-clock, telemetry-capture, and fake-hook contract tests."""
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
+import re
 
 import pytest
 import pytest_asyncio
@@ -27,6 +29,9 @@ from src import health
 from tests.fakes.ces_server import FakeCesServer
 from tests.fakes.clock import FakeClock
 from tests.fakes.genesys_peer import FakeGenesysSocket
+from tests.fakes.harness import AdapterTestHarness
+from tests.fakes.harness import ANY
+from tests.fakes.harness import StepContract
 from tests.fakes.telemetry import LogCapture
 
 _ASYNC_TIMEOUT_S = 5.0
@@ -135,3 +140,99 @@ def test_log_capture_verify_events_enforces_order(cap):
     cap.verify_events(["step_a", "step_b"])
     pytest.raises(AssertionError, cap.verify_events, ["step_b", "step_a"])
     assert cap.dump_count == 1
+
+
+@pytest.fixture(name="sink")
+def _sink():
+    return io.StringIO()
+
+
+@pytest_asyncio.fixture(name="harness")
+async def _harness(sink):
+    async with AdapterTestHarness.ces_default().with_log_sink(sink) as h:
+        yield h
+
+
+@pytest.mark.asyncio
+async def test_unfired_armed_fault_fails_teardown(sink):
+    """Armed fake fault never triggered raises teardown failure."""
+    h = (
+        AdapterTestHarness.ces_default()
+        .with_log_sink(sink)
+        .with_fault("ces", "http_429")
+    )
+    with pytest.raises(AssertionError, match="Unfired CES server faults"):
+        async with h:
+            h.verify_step(StepContract(unfired_faults=1))
+
+
+@pytest.mark.asyncio
+async def test_log_capture_silent_on_pass(harness, sink):
+    """Clean verify_events emits zero dump output."""
+    logging.getLogger("src.probe").debug(
+        "p", extra={"log_type": "probe_ok", "detail": "kv_visible"}
+    )
+    harness.verify_events(["probe_ok"])
+    assert harness.logs.dump_count == 0
+    assert sink.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_log_capture_dumps_once_on_failure(sink):
+    """Failed verify_events dumps ordered events and DEBUG KVs once."""
+    async with AdapterTestHarness.ces_default().with_log_sink(sink) as h:
+        logging.getLogger("src.probe").debug(
+            "p", extra={"log_type": "probe_ok", "detail": "kv_visible"}
+        )
+        pytest.raises(AssertionError, h.verify_events, ["probe_ok", "missing"])
+    assert h.logs.dump_count == 1
+    assert re.search(
+        r"\[0\] \+\d+ms .* DEBUG probe_ok: .*kv_visible", sink.getvalue()
+    )
+
+
+def test_harness_lifecycle_guards_reject_misordered_calls(harness, sink):
+    """verify_* fails before enter; arrange modifiers fail after enter."""
+    unentered = AdapterTestHarness.ces_default()
+    assert pytest.raises(RuntimeError, unentered.verify_events, ["any"])
+    assert pytest.raises(RuntimeError, harness.with_log_sink, sink)
+
+
+def test_step_contract_enforces_none_absent_and_binds_to_expected_event(
+    harness,
+):
+    """None requires absent field on matching event; ANY skips value."""
+    logging.getLogger("src.p").info(
+        "a", extra={"log_type": "other", "detail": "x"}
+    )
+    logging.getLogger("src.p").info(
+        "b", extra={"log_type": "target", "detail": "y"}
+    )
+    pytest.raises(
+        AssertionError,
+        harness.verify_step,
+        StepContract(
+            expected_log_types=("target",), expected_fields={"detail": None}
+        ),
+    )
+    pytest.raises(
+        AssertionError,
+        harness.verify_step,
+        StepContract(
+            expected_log_types=("target",), expected_fields={"detail": "x"}
+        ),
+    )
+    harness.verify_step(
+        StepContract(
+            expected_log_types=("target",), expected_fields={"detail": ANY}
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_harness_fails_on_swallowed_wire_violation(sink):
+    """Caught outbound wire violation still fails harness teardown."""
+    with pytest.raises(AssertionError, match="Wire violations"):
+        async with AdapterTestHarness.ces_default().with_log_sink(sink) as h:
+            with contextlib.suppress(AssertionError):
+                await h.genesys.send(_BAD_ERR)
