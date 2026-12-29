@@ -27,14 +27,16 @@ if it was already dequeued or in flight.
 import asyncio
 from collections.abc import Awaitable, Callable
 import logging
+import time
 
 import websockets
 
+from src import audio
 from src.backends import base
 
 logger = logging.getLogger(__name__)
 
-SAMPLE_RATE_HZ = 8000  # PCMU: one byte per sample.
+SAMPLE_RATE_HZ = audio.SAMPLE_RATE_HZ  # PCMU: one byte per sample.
 SEND_INTERVAL_S = 0.28
 MAX_CHUNK_BYTES = 16000  # Safety cap; the protocol limit is 64 KiB.
 PRIME_MS = 500  # Cushion kept in Genesys to absorb jitter.
@@ -53,23 +55,23 @@ class OutboundPacer:
         sink_open: Callable[[], bool],
         log_extra: base.LogExtra,
         on_error: Callable[[str], Awaitable[None]],
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ):
-        """Initializes the pacer.
-
-        Args:
-          send: Sends one binary frame to Genesys.
-          sink_open: Returns whether the Genesys socket can still be used.
-          log_extra: Builds the `extra` dict for log lines.
-          on_error: Called with a description after an unexpected error.
-        """
+        """Initializes pacer with send sink, logger builder, and clock."""
         self._send = send
         self._sink_open = sink_open
         self._log_extra = log_extra
         self._on_error = on_error
+        self._clock = clock
         self._queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
         self._buffer = bytearray()
         self._epoch = 0
         self._primed = False
+        self._turn_active = False
+        self._turn_first_audio_at: float | None = None
+        self._turn_playout_end: float | None = None
+        self._prime_hold_started_at: float | None = None
         self._stop_event = asyncio.Event()
         self._stopped = False
         self._task: asyncio.Task[None] | None = None
@@ -111,24 +113,102 @@ class OutboundPacer:
         """Records that Genesys reported `playback_completed`."""
         self._playback_completed.set()
 
-    def clear_for_barge_in(self) -> None:
-        """Discards queued, buffered and in-flight audio after a barge-in."""
+    def on_turn_complete(self) -> None:
+        """Marks agent turn complete so trailing silence skips underrun log."""
+        self._turn_active = False
+        self._turn_first_audio_at = None
+        self._turn_playout_end = None
+
+    def record_turn_first_audio(self, received_at: float) -> None:
+        """Records arrival timestamp of first audio chunk in a new turn."""
+        if not self._turn_active:
+            self._turn_active = True
+            self._turn_first_audio_at = received_at
+            self._turn_playout_end = None
+
+    def _compute_purge_ms(self, received_at: float) -> int:
+        """Computes non-negative barge-in purge latency in milliseconds."""
+        return max(0, int((self._clock() - received_at) * 1000))
+
+    def _record_underrun_if_needed(self, now: float) -> None:
+        """Emits `pacer_underrun` warning when mid-turn playout ran dry."""
+        if not self._turn_active or self._turn_playout_end is None:
+            return
+        gap_ms = int((now - self._turn_playout_end) * 1000)
+        if gap_ms > 0:
+            logger.warning(
+                "Pacer underrun during agent turn",
+                extra=self._log_extra("pacer_underrun", {"gap_ms": gap_ms}),
+            )
+
+    def _take_prime_hold_s(self) -> float:
+        """Returns elapsed priming hold seconds and clears hold anchor."""
+        if self._prime_hold_started_at is None:
+            return 0.0
+        hold_s = max(0.0, self._clock() - self._prime_hold_started_at)
+        self._prime_hold_started_at = None
+        return hold_s
+
+    def _log_prime(self, chunk_size: int, hold_s: float) -> None:
+        """Logs `ces_pacer_prime` with first-audio latency less hold."""
+        first_audio_ms: int | None = None
+        if self._turn_first_audio_at is not None:
+            raw_s = (self._clock() - self._turn_first_audio_at) - hold_s
+            first_audio_ms = max(0, int(raw_s * 1000))
+            self._turn_first_audio_at = None
+        logger.info(
+            "Pacer priming Genesys buffer",
+            extra=self._log_extra(
+                "ces_pacer_prime",
+                {"chunk_size": chunk_size, "first_audio_ms": first_audio_ms},
+            ),
+        )
+
+    def _update_turn_playout_end(self, sent_bytes: int) -> None:
+        """Advances estimated turn playout end on the injected clock."""
+        if not self._turn_active:
+            return
+        now = self._clock()
+        base_end = (
+            self._turn_playout_end
+            if self._turn_playout_end is not None
+            else now
+        )
+        self._turn_playout_end = max(base_end, now) + (
+            sent_bytes / SAMPLE_RATE_HZ
+        )
+
+    def _begin_prime_send(self, is_priming_send: bool) -> float:
+        """Captures prime hold and marks primed once send is not deferred."""
+        if not is_priming_send:
+            return 0.0
+        self._primed = True
+        return self._take_prime_hold_s()
+
+    def _reset_for_barge_in(self) -> None:
+        """Resets epoch, priming, and turn state on barge-in."""
         self._epoch += 1
         self._primed = False
+        self._prime_hold_started_at = None
+        self.on_turn_complete()
+
+    def clear_for_barge_in(self, received_at: float | None = None) -> None:
+        """Purges queue/buffer, bumps epoch, and logs barge-in clear."""
+        anchor = received_at if received_at is not None else self._clock()
+        self._reset_for_barge_in()
         cleared_chunks = self._drain_queue()
         cleared_bytes = len(self._buffer)
         self._buffer.clear()
+        fields = {
+            "cleared_queue_chunks": cleared_chunks,
+            "cleared_buffer_bytes": cleared_bytes,
+            "epoch": self._epoch,
+            "purge_ms": self._compute_purge_ms(anchor),
+        }
         logger.info(
             "Cleared audio output queue and pacer buffer due to"
             " InterruptionSignal",
-            extra=self._log_extra(
-                "ces_recv_interruption_clear",
-                {
-                    "cleared_queue_chunks": cleared_chunks,
-                    "cleared_buffer_bytes": cleared_bytes,
-                    "epoch": self._epoch,
-                },
-            ),
+            extra=self._log_extra("ces_recv_interruption_clear", fields),
         )
 
     async def cancel_task(self) -> None:
@@ -321,6 +401,7 @@ class OutboundPacer:
             elapsed = now - last_send_time
 
             if not self._buffer:
+                self._prime_hold_started_at = None
                 if self._primed:
                     logger.info(
                         "Pacer buffer became empty, resetting primed state",
@@ -329,6 +410,8 @@ class OutboundPacer:
                     self._primed = False
                 await asyncio.sleep(_IDLE_SLEEP_S)
                 continue
+            if not self._primed and self._prime_hold_started_at is None:
+                self._prime_hold_started_at = self._clock()
             if elapsed < SEND_INTERVAL_S:
                 continue
             if not self._sink_open():
@@ -342,13 +425,6 @@ class OutboundPacer:
             is_priming_send = not self._primed
             if is_priming_send:
                 chunk_size = min(PRIME_BYTES, len(self._buffer))
-                self._primed = True
-                logger.info(
-                    "Pacer priming Genesys buffer",
-                    extra=self._log_extra(
-                        "ces_pacer_prime", {"chunk_size": chunk_size}
-                    ),
-                )
             else:
                 # Send the audio that should have played since the last send.
                 chunk_size = min(
@@ -367,9 +443,11 @@ class OutboundPacer:
                 # waited long enough (end of utterance).
                 await asyncio.sleep(_IDLE_SLEEP_S)
                 continue
+            prime_hold_s = self._begin_prime_send(is_priming_send)
             if not await self._send_chunk(chunk_size):
                 return
             if is_priming_send:
+                self._log_prime(chunk_size, prime_hold_s)
                 last_send_time = now
             else:
                 last_send_time += chunk_size / SAMPLE_RATE_HZ
@@ -377,6 +455,7 @@ class OutboundPacer:
     async def _send_chunk(self, chunk_size: int) -> bool:
         epoch = self._epoch
         chunk = bytes(self._buffer[:chunk_size])
+        self._record_underrun_if_needed(self._clock())
         try:
             await self._send(chunk)
         except websockets.exceptions.ConnectionClosed:
@@ -399,6 +478,7 @@ class OutboundPacer:
         self._playout_end = max(self._playout_end, now) + (
             len(chunk) / SAMPLE_RATE_HZ
         )
+        self._update_turn_playout_end(len(chunk))
         self._playback_completed.clear()
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(

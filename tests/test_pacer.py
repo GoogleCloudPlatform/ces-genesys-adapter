@@ -14,11 +14,17 @@
 
 """Unit tests for the outbound pacer."""
 
+# pylint: disable=protected-access
+
 import asyncio
 import unittest
 from unittest import mock
 
+import pytest
+
 from src import pacer
+from tests.fakes import clock as fake_clock
+from tests.fakes import telemetry
 
 
 def _log_extra(log_type, data=None):
@@ -133,6 +139,204 @@ class OutboundPacerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.pacer.queued_chunks, 0)
         self.assertEqual(self.pacer.queued_bytes, 0)
+
+
+@pytest.fixture(name="pacer_logs")
+def _pacer_logs_fixture():
+    cap = telemetry.LogCapture("src.pacer").attach()
+    yield cap
+    cap.detach()
+
+
+def _log_field_values(
+    cap: telemetry.LogCapture, *, log_type: str, field: str
+) -> list:
+    return [e.record[field] for e in cap.events if e.log_type == log_type]
+
+
+async def _run_prime_reprime_and_barge_in() -> None:
+    clk = fake_clock.FakeClock(10.0)
+    prime_ev, empty_ev = asyncio.Event(), asyncio.Event()
+    send_calls = 0
+
+    def extra(log_type: str, data=None):
+        if log_type == "ces_pacer_empty":
+            empty_ev.set()
+        elif log_type == "ces_pacer_prime":
+            prime_ev.set()
+        return {"log_type": log_type, **(data or {})}
+
+    async def send(chunk: bytes) -> None:
+        nonlocal send_calls
+        del chunk
+        send_calls += 1
+        if send_calls == 1:
+            await clk.advance(0.015)
+
+    async def on_error(msg: str) -> None:
+        raise AssertionError(msg)
+
+    out = pacer.OutboundPacer(
+        send=send,
+        sink_open=lambda: True,
+        log_extra=extra,
+        on_error=on_error,
+        clock=clk.now,
+    )
+    out.record_turn_first_audio(clk.now())
+    await clk.advance(0.010)
+    out.enqueue(b"\x7f" * 800)
+    out.start()
+    try:
+        # Advance virtual clock during priming hold to verify hold exclusion.
+        while out._prime_hold_started_at is None:
+            await clk.sleep(0)
+        await clk.advance(0.280)
+        await asyncio.wait_for(prime_ev.wait(), 2.0)
+        await asyncio.wait_for(empty_ev.wait(), 2.0)
+        prime_ev.clear()
+        out.enqueue(b"\x7f" * 800)
+        await asyncio.wait_for(prime_ev.wait(), 2.0)
+        barge_at = clk.now()
+        await clk.advance(0.025)
+        out.clear_for_barge_in(received_at=barge_at)
+        out.clear_for_barge_in()
+    finally:
+        await out.stop()
+
+
+@pytest.mark.asyncio
+async def test_pacer_logs_first_audio_ms_on_prime_and_purge_ms_on_barge_in(
+    pacer_logs,
+):
+    """Logs first_audio_ms on first turn prime and purge_ms on barge-in."""
+    await asyncio.wait_for(_run_prime_reprime_and_barge_in(), 5.0)
+    assert _log_field_values(
+        pacer_logs, log_type="ces_pacer_prime", field="first_audio_ms"
+    ) == [25, None], pacer_logs.dump_once()
+    assert _log_field_values(
+        pacer_logs, log_type="ces_recv_interruption_clear", field="purge_ms"
+    ) == [25, 0], pacer_logs.dump_once()
+
+
+async def _run_deferred_tiny_prime_and_reprime() -> int:
+    clk = fake_clock.FakeClock(10.0)
+    deferred_ev, prime_ev, empty_ev = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    sent: list[bytes] = []
+    sink_checks = 0
+
+    def sink_open() -> bool:
+        nonlocal sink_checks
+        sink_checks += 1
+        if sink_checks == 2:
+            deferred_ev.set()
+        return True
+
+    def extra(log_type: str, data=None):
+        if log_type == "ces_pacer_empty":
+            empty_ev.set()
+        elif log_type == "ces_pacer_prime":
+            prime_ev.set()
+        return {"log_type": log_type, **(data or {})}
+
+    async def send(chunk: bytes) -> None:
+        sent.append(chunk)
+
+    async def on_error(msg: str) -> None:
+        raise AssertionError(msg)
+
+    out = pacer.OutboundPacer(
+        send=send,
+        sink_open=sink_open,
+        log_extra=extra,
+        on_error=on_error,
+        clock=clk.now,
+    )
+    out.record_turn_first_audio(clk.now())
+    out.enqueue(b"\x7f" * 80)
+    out.start()
+    try:
+        await asyncio.wait_for(deferred_ev.wait(), 2.0)
+        sent_before_topup = len(sent)
+        out.enqueue(b"\x7f" * 800)
+        await asyncio.wait_for(prime_ev.wait(), 2.0)
+        await asyncio.wait_for(empty_ev.wait(), 2.0)
+        prime_ev.clear()
+        out.enqueue(b"\x7f" * 800)
+        await asyncio.wait_for(prime_ev.wait(), 2.0)
+        return sent_before_topup
+    finally:
+        await out.stop()
+
+
+@pytest.mark.asyncio
+async def test_pacer_defers_tiny_first_chunk_without_dropping_prime_log(
+    pacer_logs,
+):
+    """Tiny first chunk deferral still logs prime once and None on re-prime."""
+    sent_before = await asyncio.wait_for(
+        _run_deferred_tiny_prime_and_reprime(), 5.0
+    )
+    assert sent_before == 0, pacer_logs.dump_once()
+    assert _log_field_values(
+        pacer_logs, log_type="ces_pacer_prime", field="first_audio_ms"
+    ) == [0, None], pacer_logs.dump_once()
+
+
+async def _run_underrun_and_turn_complete() -> None:
+    clk, sent_ev = fake_clock.FakeClock(10.0), asyncio.Event()
+
+    def extra(log_type: str, data=None):
+        return {"log_type": log_type, **(data or {})}
+
+    async def send(chunk: bytes) -> None:
+        del chunk
+        sent_ev.set()
+
+    async def on_error(msg: str) -> None:
+        raise AssertionError(msg)
+
+    out = pacer.OutboundPacer(
+        send=send,
+        sink_open=lambda: True,
+        log_extra=extra,
+        on_error=on_error,
+        clock=clk.now,
+    )
+    out.record_turn_first_audio(clk.now())
+    out.enqueue(b"\x7f" * 800)
+    out.start()
+    try:
+        await asyncio.wait_for(sent_ev.wait(), 2.0)
+        sent_ev.clear()
+        await clk.advance(0.350)
+        out.enqueue(b"\x7f" * 800)
+        await asyncio.wait_for(sent_ev.wait(), 2.0)
+        sent_ev.clear()
+        out.on_turn_complete()
+        await clk.advance(0.500)
+        out.enqueue(b"\x7f" * 800)
+        await asyncio.wait_for(sent_ev.wait(), 2.0)
+    finally:
+        await out.stop()
+
+
+@pytest.mark.asyncio
+async def test_pacer_logs_underrun_mid_turn_and_suppresses_after_turn_complete(
+    pacer_logs,
+):
+    """Emits pacer_underrun mid-turn and suppresses after TurnComplete."""
+    await asyncio.wait_for(_run_underrun_and_turn_complete(), 5.0)
+    assert _log_field_values(
+        pacer_logs, log_type="pacer_underrun", field="gap_ms"
+    ) == [250], pacer_logs.dump_once()
+    assert (
+        sum(e.level == "WARNING" for e in pacer_logs.events) == 1
+    ), pacer_logs.dump_once()
 
 
 if __name__ == "__main__":
