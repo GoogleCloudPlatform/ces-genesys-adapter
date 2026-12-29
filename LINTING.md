@@ -20,8 +20,8 @@ Every pull request runs the `tests` workflow (`.github/workflows/tests.yml`):
 
 * **pytest**: the unit tests.
 * **style**:
-  * Python files **added** by the pull request must pass `pyink --check` and
-    `pylint`. This check is blocking.
+  * Python files **added since `main`** must pass `pyink --check` and
+    `pylint`, so stacked PRs stay held to the gate. This check is blocking.
   * Pre-existing files that the pull request **modifies** are checked too, but
     findings are reported without failing the build. Bring them into
     compliance when you rewrite them.

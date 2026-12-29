@@ -42,9 +42,9 @@ jobs:
   style:
     # Google Python Style Guide: pyink (formatting) and pylint (.pylintrc).
     # Tool versions are pinned here rather than in uv.lock (see LINTING.md).
-    # New Python files must pass (blocking). Modified pre-existing files are
-    # reported but don't fail the build; they're brought into compliance as
-    # they're rewritten.
+    # Python files added since `main` must pass (blocking), so stacked PRs stay
+    # held to the gate. Modified pre-existing files are reported without
+    # failing the build; they're brought into compliance as they're rewritten.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -73,14 +73,25 @@ jobs:
 
       - name: Find changed Python files
         id: changed
+        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          set -o pipefail
           if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             BASE_SHA="$(git rev-list --max-parents=0 HEAD | tail -n 1)"
           fi
-          git diff --name-only --no-renames --diff-filter=A "${BASE_SHA}" HEAD -- '*.py' > added.txt
-          git diff --name-only --no-renames --diff-filter=M "${BASE_SHA}" HEAD -- '*.py' > modified.txt
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            echo "origin/main not found; fetch-depth: 0 is required for stacked PR checks" >&2
+            exit 1
+          fi
+          MAIN_BASE="$(git merge-base origin/main HEAD)"
+          {
+            git diff --name-only --no-renames --diff-filter=A "${BASE_SHA}" HEAD -- '*.py'
+            git diff --name-only --no-renames --diff-filter=A "${MAIN_BASE}" HEAD -- '*.py'
+          } | sort -u > added.txt
+          git diff --name-only --no-renames --diff-filter=M "${BASE_SHA}" HEAD -- '*.py' \
+            | sort -u | comm -23 - added.txt > modified.txt
           echo "Added:"; cat added.txt; echo "Modified:"; cat modified.txt
 
       - name: pyink and pylint on added files (blocking)
