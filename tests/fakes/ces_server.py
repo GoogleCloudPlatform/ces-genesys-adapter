@@ -177,19 +177,44 @@ class RefusingCesConnect:
         raise AssertionError("connect must not be called")
 
 
+class _FakeTransportHandle:
+    """Minimal TCP transport stand-in recording synchronous `abort()` calls."""
+
+    aborted = False
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
 class FakeCesTransport:
-    """In-memory CES transport leaf fake with programmable send faults."""
+    """In-memory `CesTransport` leaf fake with programmable send/recv/close."""
 
     def __init__(
         self,
         *,
         on_send: Callable[[str | bytes], Awaitable[None]] | None = None,
+        on_recv: Callable[[], Awaitable[str | bytes]] | None = None,
+        on_close: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.state = protocol.State.OPEN
+        self.transport = _FakeTransportHandle()
         self.sent: list[str | bytes] = []
         self._on_send = on_send
+        self._on_recv = on_recv
+        self._on_close = on_close
 
     async def send(self, message: str | bytes) -> None:
         self.sent.append(message)
         if self._on_send is not None:
             await self._on_send(message)
+
+    async def recv(self) -> str | bytes:
+        if self._on_recv is not None:
+            return await self._on_recv()
+        await asyncio.Event().wait()
+        return ""
+
+    async def close(self) -> None:
+        self.state = protocol.State.CLOSED
+        if self._on_close is not None:
+            await self._on_close()
