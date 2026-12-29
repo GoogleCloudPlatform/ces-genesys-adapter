@@ -14,11 +14,15 @@
 
 """CES BidiRunSession over WebSocket (`ces` connectivity mode)."""
 
+import asyncio
 import base64
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+import dataclasses
+import enum
 import json
 import logging
-from typing import Any
+from typing import Any, Protocol, TypeVar
+from urllib import parse as urllib_parse
 
 import websockets
 from websockets import protocol
@@ -29,6 +33,8 @@ from src.backends import base
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 CES_WS_BASE_URL = (
     "wss://ces.googleapis.com/ws/google.cloud.ces.v1.SessionService/"
     "BidiRunSession/locations/"
@@ -38,6 +44,244 @@ _OPEN_TIMEOUT_S = 30  # Survives bursts of network delay.
 _CLEAN_CLOSE_CODES = (1000, 1001)
 # WebSocket close code when no close frame was received.
 _ABNORMAL_CLOSE_CODE = 1006
+_DEPLOYMENT_PATH_SEGMENTS = 8
+_MAX_RESOURCE_PATH_LEN = 512
+_ALLOWED_CES_HOSTS = frozenset(
+    {
+        "ces.googleapis.com",
+        "ces.us.rep.googleapis.com",
+        "ces.eu.rep.googleapis.com",
+    }
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+RECEIVE_QUEUE_MAXSIZE = 256
+CLOSE_TIMEOUT_S = 1.0
+KEEPALIVE_INTERVAL_S = 20.0
+KEEPALIVE_TIMEOUT_S = 20.0
+SETUP_ATTEMPT_TIMEOUT_S = 1.0
+ROLLOVER_MAX_ATTEMPTS = 4
+ROLLOVER_BUDGET_S = 5.0
+ROLLOVER_BACKOFF_CAPS_S = (0.25, 0.5, 1.0)
+CONFIRM_QUIET_WINDOW_S = 2.0
+ABRUPT_RESUME_BUDGET = 1
+FINISH_DRAIN_TIMEOUT_S = 5.0
+
+
+class CesTransport(Protocol):
+    """Minimal WebSocket transport interface used by `CesWebSocketBackend`."""
+
+    state: protocol.State
+
+    async def send(self, message: str | bytes) -> None:
+        """Sends one outbound WebSocket frame."""
+
+    async def recv(self) -> str | bytes:
+        """Receives the next inbound WebSocket frame."""
+
+    async def close(self) -> None:
+        """Closes the WebSocket connection."""
+
+
+class WebSocketConnect(Protocol):
+    """Factory protocol matching `websockets.connect`."""
+
+    def __call__(self, uri: str, **kwargs: Any) -> Awaitable[CesTransport]:
+        """Connects to `uri` and returns an open `CesTransport`."""
+
+
+class AuthClient(Protocol):
+    """Credential provider protocol for CES bearer token and project ID."""
+
+    async def get_project_id(self) -> str:
+        """Returns the GCP project ID for `X-Goog-User-Project`."""
+
+    async def get_token(self) -> str:
+        """Returns a fresh bearer token for CES authentication."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CesBackendDeps:
+    """Injected runtime collaborators for `CesWebSocketBackend`."""
+
+    connect: WebSocketConnect | None = None
+    auth_client: AuthClient | None = None
+    clock: base.Clock = dataclasses.field(default_factory=base.SystemClock)
+    jitter: Callable[[float], float] | None = None
+
+
+class _SocketRole(enum.Enum):
+    """Lifecycle role of one CES WebSocket slot."""
+
+    FIRST = "first"
+    REPLACEMENT = "replacement"
+
+
+@dataclasses.dataclass(frozen=True)
+class _CloseInfo:
+    """Observed WebSocket close code, reason, and non-close fatal flag."""
+
+    code: int
+    reason: str
+    fatal: bool = False
+
+
+class _AttemptDeadlineError(TimeoutError):
+    """Clock-driven timeout expiry for bounded setup, rollover, or teardown."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedSession:
+    """Validated CES inputs produced by `prepare()` before any network I/O.
+
+    Invariants:
+      - `agent_id`, `location`, and `session_name` are non-empty strings.
+    """
+
+    agent_id: str
+    deployment_id: str | None
+    location: str
+    session_name: str
+    variables: Mapping[str, Any]
+    initial_message: Any | None
+
+    def __post_init__(self) -> None:
+        """Enforces non-empty identity fields; raises `ValueError`."""
+        if not self.agent_id or not self.location or not self.session_name:
+            raise ValueError("Prepared session fields must be non-empty")
+
+
+@dataclasses.dataclass
+class _SocketSlot:
+    """One live CES WebSocket and its reader, quiet timer, and state.
+
+    Invariants:
+      - `confirmed` transitions `False -> True` once via `mark_confirmed()`,
+        and never after `closed` or `retired`.
+      - `retired` transitions `False -> True` once, suppressing queue writes.
+    """
+
+    socket: CesTransport
+    role: _SocketRole
+    confirmed: bool = False
+    closed: bool = False
+    retired: bool = False
+    goaway_received: bool = False
+    first_input_at: float | None = None
+    reader_task: asyncio.Task[None] | None = None
+    quiet_task: asyncio.Task[None] | None = None
+    closed_event: asyncio.Event = dataclasses.field(
+        default_factory=asyncio.Event
+    )
+    close_info: _CloseInfo | None = None
+
+    def __post_init__(self) -> None:
+        """Enforces `_SocketRole` type invariant; raises `ValueError`."""
+        if not isinstance(self.role, _SocketRole):
+            raise ValueError(f"Invalid socket role: {self.role!r}")
+
+    def mark_confirmed(self) -> bool:
+        """Marks slot confirmed once; returns True only on transition."""
+        if self.confirmed or self.closed or self.retired:
+            return False
+        self.confirmed = True
+        return True
+
+    def mark_closed(self, info: _CloseInfo) -> None:
+        """Records observed close metadata and wakes close waiters."""
+        self.closed = True
+        self.close_info = info
+        self.closed_event.set()
+
+    def mark_retired(self) -> None:
+        """Marks slot retired monotonically once, suppressing queue writes."""
+        self.retired = True
+
+
+@dataclasses.dataclass
+class _LifecycleFlags:
+    """Mutable per-backend lifecycle flags and abrupt-resume counter."""
+
+    abrupt_resumes_used: int = 0
+    v2_started: bool = False
+    in_rollover_call: bool = False
+    end_session_received: bool = False
+    closing: bool = False
+
+
+def _validate_ces_url(url: str) -> None:
+    """Rejects non-allowlisted CES hosts or schemes before sending tokens."""
+    parsed = urllib_parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    invalid_parts = bool(
+        parsed.username or parsed.password or parsed.query or parsed.fragment
+    )
+    allowed = (host in _ALLOWED_CES_HOSTS and parsed.scheme == "wss") or (
+        host in _LOOPBACK_HOSTS and parsed.scheme in ("ws", "wss")
+    )
+    if invalid_parts or not allowed:
+        raise base.BackendOpenError(
+            base.INFO_SETUP_FAILED, retryable=False, is_availability_error=False
+        )
+
+
+async def _cancel_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+    """Cancels all live non-current tasks and awaits them without raising."""
+    current = asyncio.current_task()
+    live = [t for t in tasks if t is not current and not t.done()]
+    for task in live:
+        task.cancel()
+    if live:
+        await asyncio.gather(*live, return_exceptions=True)
+
+
+async def _await_with_clock_timeout(
+    coro: Coroutine[Any, Any, _T], timeout_s: float, clock: base.Clock
+) -> _T:
+    """Bounds `coro` by `timeout_s` on `clock`; raises deadline error."""
+    if timeout_s <= 0:
+        coro.close()
+        raise _AttemptDeadlineError("Operation budget exhausted")
+    work = asyncio.create_task(coro)
+    timer = asyncio.create_task(clock.sleep(timeout_s))
+    return await _race_work_and_timer(work, timer)
+
+
+async def _race_work_and_timer(
+    work: asyncio.Task[_T], timer: asyncio.Task[None]
+) -> _T:
+    """Returns `work`'s result or cancels both tasks on timeout or cancel."""
+    try:
+        done, _ = await asyncio.wait(
+            {work, timer}, return_when=asyncio.FIRST_COMPLETED
+        )
+    except asyncio.CancelledError:
+        await _cancel_tasks([work, timer])
+        raise
+    if work in done:
+        await _cancel_tasks([timer])
+        return work.result()
+    await _cancel_tasks([work])
+    raise _AttemptDeadlineError("Operation timed out")
+
+
+def _is_slot_open(slot: _SocketSlot | None) -> bool:
+    """Returns True when `slot` is active, unretired, and WebSocket OPEN."""
+    return (
+        slot is not None
+        and not slot.closed
+        and not slot.retired
+        and slot.socket.state == protocol.State.OPEN
+    )
+
+
+def _extract_agent_variables(start: base.SessionStart) -> dict[str, Any]:
+    """Filters non-underscore variables and attaches `adapterSessionId`."""
+    raw = start.input_variables or start.variables
+    filtered = {k: v for k, v in raw.items() if not k.startswith("_")}
+    if start.adapter_session_id:
+        filtered["adapterSessionId"] = start.adapter_session_id
+    return filtered
 
 
 def close_sys_error(code: int, reason: str) -> str | None:
@@ -99,29 +343,161 @@ class CesWebSocketBackend:
         self,
         log_extra: base.LogExtra,
         base_url: str = CES_WS_BASE_URL,
-    ):
-        """Initializes the backend.
-
-        Args:
-          log_extra: Builds the `extra` dict for log lines.
-          base_url: WebSocket URL prefix; the location is appended.
-        """
+        *,
+        deps: CesBackendDeps | None = None,
+    ) -> None:
+        """Initializes backend dependencies without network I/O (no errors)."""
+        resolved = deps or CesBackendDeps()
         self._log_extra = log_extra
         self._base_url = base_url
-        self._websocket = None
+        self._connect_fn = resolved.connect
+        self._auth_client = resolved.auth_client
+        self._clock = resolved.clock
+        self._jitter = resolved.jitter
+        self._websocket: Any = None
+        self._init_session_state()
+
+    def _init_session_state(self) -> None:
+        """Initializes per-call mutable queues, slots, and flags."""
         self._session_name: str | None = None
+        self._prepared: _PreparedSession | None = None
+        self._receive_queue: asyncio.Queue[base.BackendEvent | None] = (
+            asyncio.Queue(maxsize=RECEIVE_QUEUE_MAXSIZE)
+        )
+        self._active: _SocketSlot | None = None
+        self._pending: _SocketSlot | None = None
+        self._retire_tasks: dict[asyncio.Task[None], _SocketSlot] = {}
+        self._flags = _LifecycleFlags()
 
     @property
     def agent_session_id(self) -> str | None:
-        """The CES session name, once a session has been opened."""
+        """The CES session name, once prepared or opened (read-only)."""
+        return self._session_name
+
+    @property
+    def ces_session_id(self) -> str | None:
+        """The CES session resource name, once prepared or opened."""
         return self._session_name
 
     def is_connected(self) -> bool:
-        """Returns whether the WebSocket is open."""
+        """Returns whether any managed CES transport is currently open.
+
+        Contract: in=none; out=bool; state=read-only; effects=none;
+        idempotency=idempotent; errors=none.
+        """
+        if _is_slot_open(self._pending) or _is_slot_open(self._active):
+            return True
         return (
-            self._websocket is not None
+            self._active is None
+            and self._pending is None
+            and self._websocket is not None
             and self._websocket.state == protocol.State.OPEN
         )
+
+    def prepare(self, start: base.SessionStart) -> None:
+        """Validates and stores CES inputs synchronously before network I/O.
+
+        Contract: in=SessionStart; out=None; state=_prepared, _session_name;
+        effects=input_ignored/input_error logs; idempotency=idempotent;
+        errors=BackendInputError.
+        """
+        self._warn_ignored_inputs(start.input_variables)
+        deployment_id, agent_id = self._resolve_agent_ids(start)
+        location = self._require_location(agent_id)
+        session_name = f"{agent_id}/sessions/{start.session_id}"
+        self._prepared = _PreparedSession(
+            agent_id=agent_id,
+            deployment_id=deployment_id,
+            location=location,
+            session_name=session_name,
+            variables=_extract_agent_variables(start),
+            initial_message=start.initial_message,
+        )
+        self._session_name = session_name
+
+    def _warn_ignored_inputs(self, raw_vars: Mapping[str, Any]) -> None:
+        """Logs `input_ignored` without echoing values for unused mode keys."""
+        if "_conversation_profile_id" not in raw_vars:
+            return
+        logger.info(
+            "Ignoring unused input variable for CES mode",
+            extra=self._log_extra(
+                "input_ignored",
+                {
+                    "field": "_conversation_profile_id",
+                    "reason": "ignored_in_ces_mode",
+                },
+            ),
+        )
+
+    def _resolve_agent_ids(
+        self, start: base.SessionStart
+    ) -> tuple[str | None, str]:
+        """Validates `_deployment_id` or `_agent_id`; raises input error."""
+        raw = start.input_variables
+        if "_deployment_id" in raw:
+            return self._validate_deployment_id(raw["_deployment_id"])
+        if "_agent_id" in raw:
+            return None, self._validate_agent_id(raw["_agent_id"])
+        if start.agent_id:
+            return start.deployment_id, self._validate_agent_id(start.agent_id)
+        self._raise_input_error(
+            "_deployment_id",
+            "missing_agent_or_deployment",
+            base.INFO_MISSING_AGENT_OR_DEPLOYMENT,
+        )
+        raise AssertionError("unreachable")
+
+    def _validate_deployment_id(self, value: Any) -> tuple[str, str]:
+        """Validates `_deployment_id` type, length, and path structure."""
+        valid = isinstance(value, str) and len(value) <= _MAX_RESOURCE_PATH_LEN
+        parts = value.split("/") if valid else []
+        if len(parts) != _DEPLOYMENT_PATH_SEGMENTS or parts[6] != "deployments":
+            self._raise_input_error(
+                "_deployment_id",
+                "invalid_deployment_format",
+                base.INFO_INVALID_DEPLOYMENT_FORMAT,
+            )
+        return value, "/".join(parts[:6])
+
+    def _validate_agent_id(self, value: Any) -> str:
+        """Validates `_agent_id` type, non-emptiness, and max length."""
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > _MAX_RESOURCE_PATH_LEN
+        ):
+            self._raise_input_error(
+                "_agent_id",
+                "invalid_agent_format",
+                base.INFO_INVALID_AGENT_FORMAT,
+            )
+        return value
+
+    def _require_location(self, agent_id: str) -> str:
+        """Extracts and validates a safe location segment from `agent_id`."""
+        location = location_from_agent_id(agent_id)
+        if not location or any(ch in location for ch in "/?#@."):
+            self._raise_input_error(
+                "_agent_id",
+                "invalid_agent_format",
+                base.INFO_INVALID_AGENT_FORMAT,
+            )
+        return location
+
+    def _raise_input_error(
+        self, field: str, rule_message: str, caller_info: str
+    ) -> None:
+        """Logs rule-only `input_error` warning and raises input error."""
+        logger.warning(
+            "Invalid CES input for %s: %s",
+            field,
+            rule_message,
+            extra=self._log_extra(
+                "input_error", {"field": field, "error": rule_message}
+            ),
+        )
+        raise base.BackendInputError(field, rule_message, caller_info)
 
     async def open(
         self,
