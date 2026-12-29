@@ -14,15 +14,27 @@
 
 """Unit tests for CES WebSocket message translation and close mapping."""
 
+# pylint: disable=protected-access
+
+import asyncio
 import base64
 import json
 import unittest
 from unittest import mock
 
+import pytest
 import websockets
 
+from src import call_session
+from src import genesys_ws
 from src.backends import base
 from src.backends import ces_websocket
+from tests.fakes import ces_server
+from tests.fakes import genesys_peer
+
+
+def _log_extra(log_type: str, data=None) -> dict:
+    return {"log_type": log_type, **(data or {})}
 
 
 def _backend_receiving(message) -> ces_websocket.CesWebSocketBackend:
@@ -140,6 +152,75 @@ class LocationFromAgentIdTest(unittest.TestCase):
 
     def test_missing_location(self):
         self.assertIsNone(ces_websocket.location_from_agent_id("projects/p"))
+
+
+def test_outcome_enum_unspecified_zero_and_error_fields():
+    """Outcome unspecified is 0/fatal; open and backend errors keep fields."""
+    open_err = base.BackendOpenError(
+        base.INFO_SETUP_FAILED,
+        retryable=True,
+        code="http_429",
+        sys_error=base.SYS_ERROR_RESOURCE_EXHAUSTED,
+        is_availability_error=False,
+    )
+    event = base.BackendError(
+        code="1011",
+        sys_error=base.SYS_ERROR_RESOURCE_EXHAUSTED,
+        is_availability_error=False,
+        caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+    )
+    assert base.Outcome.OUTCOME_UNSPECIFIED == 0
+    assert vars(open_err) == {
+        "caller_info": base.INFO_SETUP_FAILED,
+        "retryable": True,
+        "code": "http_429",
+        "sys_error": base.SYS_ERROR_RESOURCE_EXHAUSTED,
+        "is_availability_error": False,
+    }
+    assert event == base.BackendError(
+        code="1011",
+        sys_error=base.SYS_ERROR_RESOURCE_EXHAUSTED,
+        is_availability_error=False,
+        caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        outcome=base.Outcome.OUTCOME_UNSPECIFIED,
+    )
+
+
+def _legacy_dtmf_fail_session():
+    """Returns a CallSession with real GenesysWS and failing CES send_dtmf."""
+
+    async def fail_send(message: str | bytes) -> None:
+        del message
+        raise RuntimeError("secret-dtmf-err")
+
+    sock = genesys_peer.FakeGenesysSocket()
+    genesys = genesys_ws.GenesysWS(sock, "adapter-1")
+    backend = ces_websocket.CesWebSocketBackend(_log_extra)
+    backend._websocket = ces_server.FakeCesTransport(on_send=fail_send)
+    return (
+        call_session.CallSession(genesys, "adapter-1", backend),
+        genesys,
+        sock,
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_send_dtmf_failure_sends_one_error_report_and_stays_open():
+    """Legacy send_dtmf stays open and sends one DTMF_FAILURE errorReport.
+
+    Stage 0 GenesysWS.send_error_report still adds the legacy source field
+    until the later AudioHook wire-framing change removes it, so the strict
+    Genesys socket fake records that single errorReport as one wire violation.
+    """
+    session, genesys, sock = _legacy_dtmf_fail_session()
+    await asyncio.wait_for(session.send_dtmf("5"), timeout=5.0)
+    assert not genesys.disconnect_initiated
+    assert not sock.messages("disconnect")
+    assert sock.violations == [
+        "Invalid errorReport payload: {'errorType': 'DTMF_FAILURE',"
+        " 'errorMessage': 'Failed to send DTMF',"
+        " 'source': 'CESWS.send_dtmf'}"
+    ]
 
 
 if __name__ == "__main__":

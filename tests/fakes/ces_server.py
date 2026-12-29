@@ -22,6 +22,7 @@ import json
 from typing import Any
 
 import websockets
+from websockets import protocol
 from websockets.asyncio import server as ws_server
 
 _TIMEOUT_S = 5.0
@@ -150,3 +151,21 @@ class FakeCesServer:
     def open_socket_count(self) -> int:
         """Returns count of currently open CES server connections."""
         return sum(1 for c in self.connections if not c.closed.is_set())
+
+
+class FakeCesTransport:
+    """In-memory CES transport leaf fake with programmable send faults."""
+
+    def __init__(
+        self,
+        *,
+        on_send: Callable[[str | bytes], Awaitable[None]] | None = None,
+    ) -> None:
+        self.state = protocol.State.OPEN
+        self.sent: list[str | bytes] = []
+        self._on_send = on_send
+
+    async def send(self, message: str | bytes) -> None:
+        self.sent.append(message)
+        if self._on_send is not None:
+            await self._on_send(message)
