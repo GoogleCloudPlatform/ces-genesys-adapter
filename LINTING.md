@@ -52,16 +52,17 @@ This installs the runtime dependencies plus `isort`, `pytest` and
 `pyink` and `pylint` aren't project dependencies: `pyink` pins an exact `black`
 release, which would otherwise end up in `uv.lock`. Run them with `uvx` at the
 same versions CI uses (`PYINK_VERSION` and `PYLINT_VERSION` in
-`.github/workflows/tests.yml`).
+`.github/workflows/tests.yml`), on Python 3.14 as CI does: the pinned `pylint`
+crashes on Python 3.15, the version in `.python-version`.
 
 Run these from the repository root. Pass specific files to limit the changes to
 the code you're working on:
 ```bash
-uvx pyink@26.5.1 path/to/file.py       # format
-uv run isort path/to/file.py           # sort imports
-PYTHONPATH=. uvx --with-requirements requirements.txt pylint@4.1.3 \
-    --rcfile=.pylintrc path/to/file.py # lint
-uv run pytest                          # tests
+uvx --python 3.14 pyink@26.5.1 path/to/file.py  # format
+uv run isort path/to/file.py                    # sort imports
+PYTHONPATH=. uvx --python 3.14 --with-requirements requirements.txt \
+    pylint@4.1.3 --rcfile=.pylintrc path/to/file.py  # lint
+uv run pytest                                   # tests
 ```
 
 When you update a tool version, change it in both this file and the workflow.

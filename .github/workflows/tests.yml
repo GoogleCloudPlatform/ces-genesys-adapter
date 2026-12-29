@@ -60,7 +60,10 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version-file: .python-version
+          # The pinned pylint crashes on Python 3.15 (.python-version): with
+          # jobs=4 it pickles code objects through dill, which reads co_lnotab,
+          # removed in 3.15. The style tools run on 3.14; the tests run on 3.15.
+          python-version: "3.14"
           cache: pip
 
       - name: Install tools
