@@ -47,6 +47,7 @@ _CLEAN_CLOSE_CODES = (1000, 1001)
 _ABNORMAL_CLOSE_CODE = 1006
 _DEPLOYMENT_PATH_SEGMENTS = 8
 _MAX_RESOURCE_PATH_LEN = 512
+_RETRYABLE_1011_TOKENS = ("exhausted", "unavailable", "deadline")
 _ALLOWED_CES_HOSTS = frozenset(
     {
         "ces.googleapis.com",
@@ -125,6 +126,14 @@ class _CloseInfo:
     code: int
     reason: str
     fatal: bool = False
+
+
+class _AuthFetchError(Exception):
+    """Boundary error distinguishing token lookup failures from connect I/O."""
+
+    def __init__(self, *, is_timeout: bool) -> None:
+        super().__init__("auth_timeout" if is_timeout else "auth_error")
+        self.is_timeout = is_timeout
 
 
 class _AttemptDeadlineError(TimeoutError):
@@ -285,29 +294,149 @@ def _extract_agent_variables(start: base.SessionStart) -> dict[str, Any]:
     return filtered
 
 
+def _close_code_from_error(
+    err: websockets.exceptions.ConnectionClosed,
+) -> tuple[int, str]:
+    """Extracts `(code, reason)` from a `ConnectionClosed` exception."""
+    frame = err.rcvd
+    return (frame.code, frame.reason) if frame else (_ABNORMAL_CLOSE_CODE, "")
+
+
+def is_retryable_rollover_close(code: int, reason: str) -> bool:
+    """Returns True for 1006 or 1011 exhausted/unavailable/deadline closes.
+
+    Contract: in=code, reason; out=bool; state=none; effects=none;
+    idempotency=idempotent; errors=none.
+    """
+    if code == _ABNORMAL_CLOSE_CODE:
+        return True
+    if code != 1011:
+        return False
+    lower = reason.lower()
+    return any(token in lower for token in _RETRYABLE_1011_TOKENS)
+
+
 def close_sys_error(code: int, reason: str) -> str | None:
     """Maps an unexpected CES close to a `SYS_ERROR` output variable.
 
-    Args:
-      code: WebSocket close code.
-      reason: WebSocket close reason.
-
-    Returns:
-      The `SYS_ERROR` value, or None if the close should be reported to
-      Genesys as an error instead.
+    Contract: in=code, reason; out=SYS_ERROR str|None; state=none;
+    effects=none; idempotency=idempotent; errors=none.
     """
-    if code == 1011 and "resource_exhausted" in reason.lower():
-        return "CES_RESOURCE_EXHAUSTED"
+    if code == 1011 and "exhausted" in reason.lower():
+        return base.SYS_ERROR_RESOURCE_EXHAUSTED
     if code == 1007:
-        return "CES_UNSUPPORTED_PAYLOAD"
+        return base.SYS_ERROR_UNSUPPORTED_PAYLOAD
     return None
 
 
+def _classify_unconfirmed_first_close(
+    code: int, reason: str
+) -> base.BackendError:
+    """Maps a first-socket close before confirmation to a fatal error."""
+    quota = code == 1011 and "exhausted" in reason.lower()
+    return base.BackendError(
+        code=str(code),
+        sys_error=base.SYS_ERROR_RESOURCE_EXHAUSTED if quota else None,
+        is_availability_error=not quota
+        and code in (_ABNORMAL_CLOSE_CODE, 1011),
+        caller_info=base.INFO_SETUP_FAILED,
+        outcome=base.Outcome.FATAL,
+    )
+
+
+def _first_socket_close_to_open_error(
+    err: websockets.exceptions.ConnectionClosed,
+) -> base.BackendOpenError:
+    """Maps a first-socket close during setup to non-retryable open error."""
+    code, reason = _close_code_from_error(err)
+    fatal = _classify_unconfirmed_first_close(code, reason)
+    return base.BackendOpenError(
+        fatal.caller_info,
+        code=fatal.code,
+        retryable=False,
+        sys_error=fatal.sys_error,
+        is_availability_error=fatal.is_availability_error,
+    )
+
+
+def _classify_confirmed_close(
+    code: int, reason: str, *, can_resume: bool
+) -> base.BackendError:
+    """Maps an unexpected close on a confirmed socket to a backend error."""
+    sys_err = close_sys_error(code, reason)
+    if sys_err is not None:
+        return base.BackendError(
+            code=str(code),
+            sys_error=sys_err,
+            is_availability_error=False,
+            caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+            outcome=base.Outcome.FATAL,
+        )
+    is_abrupt = code == _ABNORMAL_CLOSE_CODE or (
+        code == 1011 and "unavailable" in reason.lower()
+    )
+    outcome = (
+        base.Outcome.RESTART_WARN
+        if is_abrupt and can_resume
+        else base.Outcome.FATAL
+    )
+    return base.BackendError(
+        code=str(code),
+        sys_error=None,
+        is_availability_error=is_abrupt or code == 1011,
+        caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        outcome=outcome,
+    )
+
+
+_TRANSIENT_OPEN_ERRORS: tuple[tuple[type[Exception], str], ...] = (
+    (_AttemptDeadlineError, "DEADLINE_EXCEEDED"),
+    (TimeoutError, "connect_timeout"),
+    (OSError, "network_error"),
+)
 _GOAWAY_ERR = base.BackendError(outcome=base.Outcome.ROLLOVER)
 _SIGNAL_SPECS: Mapping[str, tuple[str, base.BackendEvent]] = {
     "interruptionSignal": ("ces_recv_interruption", base.BargeIn()),
     "goAway": ("ces_recv_goaway", _GOAWAY_ERR),
 }
+
+
+def _open_err(
+    code: str | None, *, retryable: bool, is_availability_error: bool
+) -> base.BackendOpenError:
+    """Builds a fixed-info `BackendOpenError` without a `sys_error`."""
+    return base.BackendOpenError(
+        base.INFO_SETUP_FAILED,
+        retryable=retryable,
+        code=code,
+        is_availability_error=is_availability_error,
+    )
+
+
+def _classify_ws_open_error(err: Exception) -> base.BackendOpenError:
+    """Maps WebSocket handshake HTTP status or close errors to open error."""
+    if isinstance(err, websockets.exceptions.InvalidStatus):
+        st = err.response.status_code
+        is_429, is_5xx = st == 429, st >= 500
+        return base.BackendOpenError(
+            base.INFO_SETUP_FAILED,
+            retryable=is_429 or is_5xx,
+            code=f"http_{st}",
+            sys_error=base.SYS_ERROR_RESOURCE_EXHAUSTED if is_429 else None,
+            is_availability_error=is_5xx,
+        )
+    if isinstance(err, websockets.exceptions.ConnectionClosed):
+        code, reason = _close_code_from_error(err)
+        sys_err = close_sys_error(code, reason)
+        avail = code in (_ABNORMAL_CLOSE_CODE, 1011) and sys_err is None
+        return base.BackendOpenError(
+            base.INFO_SETUP_FAILED,
+            retryable=is_retryable_rollover_close(code, reason),
+            code=str(code),
+            sys_error=sys_err,
+            is_availability_error=avail,
+        )
+    return _open_err(None, retryable=False, is_availability_error=False)
 
 
 def _count_dtmf_digits(dtmf_payload: Any) -> int:
@@ -535,6 +664,22 @@ class CesWebSocketBackend:
         )
         raise base.BackendInputError(field, rule_message, caller_info)
 
+    def _classify_open_error(self, err: Exception) -> base.BackendOpenError:
+        """Maps auth, timeout, network, or HTTP status error to open error."""
+        if isinstance(err, _AuthFetchError):
+            code = "DEADLINE_EXCEEDED" if err.is_timeout else None
+            return _open_err(
+                code,
+                retryable=err.is_timeout,
+                is_availability_error=err.is_timeout,
+            )
+        for exc_cls, code in _TRANSIENT_OPEN_ERRORS:
+            if isinstance(err, exc_cls):
+                return _open_err(
+                    code, retryable=True, is_availability_error=True
+                )
+        return _classify_ws_open_error(err)
+
     def _translate_frame_events(
         self, data: Mapping[str, Any]
     ) -> list[base.BackendEvent]:
@@ -662,6 +807,12 @@ class CesWebSocketBackend:
             return esc
         top = end_session.get("sessionEscalated")
         return top if isinstance(top, bool) else None
+
+    def _log_close_raw(self, code: int, reason: str) -> None:
+        """Logs `ces_close_raw` with raw code and redacted close reason."""
+        lvl = logging.INFO if code in _CLEAN_CLOSE_CODES else logging.WARNING
+        body = {"code": code, "reason": redaction.redact_value(reason)}
+        self._log(lvl, "ces_close_raw", body)
 
     async def open(
         self,
