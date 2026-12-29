@@ -23,23 +23,20 @@ the Dialogflow backend once it exists.
 
 import asyncio
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 import contextlib
 import json
 import os
 import socket
-from typing import Any
 import unittest
 from unittest import mock
-
-import websockets
-from websockets import protocol
-from websockets.asyncio import server as ws_server
 
 from src import auth
 from src import call_session
 from src import genesys_ws
 from src.backends import ces_websocket
+from tests.fakes import ces_server
+from tests.fakes import genesys_peer
 
 _AGENT_ID = "projects/test-proj/locations/us/apps/app-1"
 _DEPLOYMENT_ID = f"{_AGENT_ID}/deployments/dep-1"
@@ -47,130 +44,9 @@ _CONVERSATION_ID = "11111111-2222-3333-4444-555555555555"
 _DISCONNECT_EVENT = "sys.remote-call-disconnected"
 _TIMEOUT_S = 5.0
 
-# A CES script receives the connection index and the connection, and plays
-# the server side of the scenario.
-CesScript = Callable[[int, "FakeCesConnection"], Awaitable[None]]
-
-
-class FakeGenesysSocket:
-    """In-memory stand-in for the Genesys AudioHook WebSocket."""
-
-    def __init__(self):
-        self.state = protocol.State.OPEN
-        self.sent: list[str | bytes] = []
-        self._inbound: asyncio.Queue[str | bytes | None] = asyncio.Queue()
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self) -> str | bytes:
-        message = await self._inbound.get()
-        if message is None:
-            raise StopAsyncIteration
-        return message
-
-    async def send(self, data: str | bytes) -> None:
-        if self.state != protocol.State.OPEN:
-            raise websockets.exceptions.ConnectionClosedOK(None, None)
-        self.sent.append(data)
-
-    def push(self, message: dict[str, Any] | bytes | None) -> None:
-        """Queues a message from Genesys; None ends the connection."""
-        if isinstance(message, dict):
-            message = json.dumps(message)
-        self._inbound.put_nowait(message)
-
-    def end(self) -> None:
-        """Closes the socket the way Genesys does after `disconnect`."""
-        self.state = protocol.State.CLOSED
-        self.push(None)
-
-    def messages(self, message_type: str | None = None) -> list[dict]:
-        """Returns the JSON messages sent to Genesys, optionally filtered."""
-        parsed = [json.loads(m) for m in self.sent if isinstance(m, str)]
-        if message_type is None:
-            return parsed
-        return [m for m in parsed if m.get("type") == message_type]
-
-    def audio_bytes(self) -> int:
-        """Returns the number of audio bytes sent to Genesys."""
-        return sum(len(m) for m in self.sent if isinstance(m, bytes))
-
-
-class FakeCesConnection:
-    """Server side of one CES WebSocket connection."""
-
-    def __init__(self, connection: ws_server.ServerConnection):
-        self.connection = connection
-        self.received: list[dict[str, Any]] = []
-        self.closed = asyncio.Event()
-
-    async def send(self, message: dict[str, Any]) -> None:
-        await self.connection.send(json.dumps(message))
-
-    async def send_audio(self, size: int) -> None:
-        audio = base64.b64encode(b"\x7f" * size).decode()
-        await self.send({"sessionOutput": {"audio": audio}})
-
-    async def wait_for(self, predicate: Callable[[dict], bool]) -> dict:
-        """Waits until a received message matches the predicate."""
-        async with asyncio.timeout(_TIMEOUT_S):
-            while True:
-                for message in self.received:
-                    if predicate(message):
-                        return message
-                await asyncio.sleep(0.01)
-
-    async def read_forever(self) -> None:
-        try:
-            async for raw in self.connection:
-                self.received.append(json.loads(raw))
-        except websockets.exceptions.ConnectionClosed:
-            pass
-        finally:
-            self.closed.set()
-
-
-class FakeCesServer:
-    """A localhost WebSocket server that plays a CES script."""
-
-    def __init__(self, script: CesScript, reject_first: int = 0):
-        self._script = script
-        self._reject_remaining = reject_first
-        self.rejected = 0
-        self.connections: list[FakeCesConnection] = []
-        self._server = None
-
-    @property
-    def base_url(self) -> str:
-        port = self._server.sockets[0].getsockname()[1]
-        return f"ws://127.0.0.1:{port}/ws/BidiRunSession/locations/"
-
-    async def __aenter__(self) -> "FakeCesServer":
-        self._server = await ws_server.serve(
-            self._handle, "127.0.0.1", 0, process_request=self._process_request
-        )
-        return self
-
-    async def __aexit__(self, *exc_info) -> None:
-        self._server.close()
-        await self._server.wait_closed()
-
-    def _process_request(self, connection, request):
-        del request  # Unused.
-        if self._reject_remaining <= 0:
-            return None
-        self._reject_remaining -= 1
-        self.rejected += 1
-        return connection.respond(503, "Service Unavailable\n")
-
-    async def _handle(self, connection: ws_server.ServerConnection) -> None:
-        ces = FakeCesConnection(connection)
-        index = len(self.connections)
-        self.connections.append(ces)
-        reader = asyncio.create_task(ces.read_forever())
-        await self._script(index, ces)
-        await reader
+FakeCesConnection = ces_server.FakeCesConnection
+FakeCesServer = ces_server.FakeCesServer
+FakeGenesysSocket = genesys_peer.FakeGenesysSocket
 
 
 def _open_message(input_variables: dict[str, str], conv_id: str) -> dict:
