@@ -1192,6 +1192,16 @@ class CesWebSocketBackend:
             )
         )
 
+    def _select_teardown_slot(self) -> _SocketSlot | None:
+        """Selects old socket while alive and new unconfirmed, else newest."""
+        if _is_slot_open(self._active) and (
+            self._pending is None or not self._pending.confirmed
+        ):
+            return self._active
+        if _is_slot_open(self._pending):
+            return self._pending
+        return None
+
     async def _discard_websocket(self) -> None:
         """Closes a half-set-up socket so a retry starts clean."""
         if self._websocket is None:
@@ -1319,14 +1329,141 @@ class CesWebSocketBackend:
             raise
 
     async def send_audio(self, chunk: bytes) -> None:
-        """Sends caller audio; dropped silently if not connected.
+        """Sends caller PCMU audio on the active CES socket.
 
-        Args:
-          chunk: PCMU audio at 8 kHz.
-
-        Raises:
-          BackendSendError: The send failed.
+        Contract: in=bytes; out=None; state=read-only;
+        effects=WebSocket audio send; idempotency=non-idemp;
+        errors=BackendSendError on non-close failure only.
         """
+        if not self._flags.v2_started:
+            await self._send_audio_legacy(chunk)
+            return
+        slot = self._active
+        if not chunk or not _is_slot_open(slot):
+            return
+        payload = base64.b64encode(chunk).decode("utf-8")
+        await self._send_input_frame(
+            slot.socket, {"realtimeInput": {"audio": payload}}, is_dtmf=False
+        )
+
+    async def send_dtmf(self, digit: str) -> None:
+        """Sends one DTMF digit on the active CES socket.
+
+        Contract: in=digit str; out=None; state=read-only;
+        effects=WebSocket DTMF send; idempotency=non-idemp;
+        errors=BackendSendError on non-close failure only.
+        """
+        if not self._flags.v2_started:
+            await self._send_dtmf_legacy(digit)
+            return
+        slot = self._active
+        if not digit or not _is_slot_open(slot):
+            return
+        await self._send_input_frame(
+            slot.socket, {"realtimeInput": {"dtmf": digit}}, is_dtmf=True
+        )
+
+    async def _send_input_frame(
+        self, socket: CesTransport, frame: Mapping[str, Any], *, is_dtmf: bool
+    ) -> None:
+        """Sends audio/DTMF frame, catching `ConnectionClosed` (code only)."""
+        try:
+            await socket.send(json.dumps(frame))
+        except websockets.exceptions.ConnectionClosed as err:
+            code, _ = _close_code_from_error(err)
+            log_type = (
+                "ces_send_dtmf_closed" if is_dtmf else "ces_send_audio_closed"
+            )
+            logger.warning(
+                "CES socket closed during send (code=%s)",
+                code,
+                extra=self._log_extra(log_type, {"code": code}),
+            )
+        except Exception as err:
+            raise self._wrap_send_error(err, is_dtmf=is_dtmf) from err
+
+    def _wrap_send_error(
+        self, err: Exception, *, is_dtmf: bool
+    ) -> base.BackendSendError:
+        """Logs non-close send failure and returns fixed caller-safe error."""
+        log_type = "ces_send_dtmf_error" if is_dtmf else "ces_send_audio_error"
+        logger.error(
+            "Error sending input to CES",
+            exc_info=True,
+            extra=self._log_extra(log_type, None),
+        )
+        if is_dtmf:
+            return _dtmf_send_error(None, err)
+        return base.BackendSendError(
+            base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+            error_type="AUDIO_SEND_FAILURE",
+        )
+
+    async def send_event(self, name: str) -> None:
+        """Sends a named event on the teardown socket; failures are suppressed.
+
+        Contract: in=event name; out=None; state=read-only; effects=WebSocket
+        event send + logs; idempotency=non-idemp; errors=none (never raises).
+        """
+        socket = self._resolve_event_socket()
+        if socket is None:
+            logger.warning(
+                "Cannot send event, CES WS not connected",
+                extra=self._log_extra("ces_send_event_skip", None),
+            )
+            return
+        await self._send_event_on(socket, name)
+
+    def _resolve_event_socket(self) -> CesTransport | None:
+        """Returns teardown slot's socket in v2 mode or legacy `_websocket`."""
+        if self._flags.v2_started:
+            slot = self._select_teardown_slot()
+            return slot.socket if slot is not None else None
+        return self._websocket if self.is_connected() else None
+
+    async def _send_event_on(self, socket: CesTransport, name: str) -> None:
+        """Sends one named realtimeInput event within `CLOSE_TIMEOUT_S`."""
+        event_message = {"realtimeInput": {"event": {"event": name}}}
+        try:
+            await _await_with_clock_timeout(
+                socket.send(json.dumps(event_message)),
+                CLOSE_TIMEOUT_S,
+                self._clock,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            _abort_transport(socket)
+            logger.error(
+                "Error sending '%s' event to CES",
+                name,
+                exc_info=True,
+                extra=self._log_extra("ces_send_event_error", None),
+            )
+            return
+        logger.info(
+            "Sent '%s' event to CES",
+            name,
+            extra=self._log_extra("ces_send_event_success", event_message),
+        )
+
+    async def _send_half_close_on(self, socket: CesTransport) -> bool:
+        """Sends `clientHalfClose` within `CLOSE_TIMEOUT_S`; True on success."""
+        try:
+            await _await_with_clock_timeout(
+                socket.send(json.dumps({"clientHalfClose": True})),
+                CLOSE_TIMEOUT_S,
+                self._clock,
+            )
+            return True
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            _abort_transport(socket)
+            logger.error(
+                "Error sending clientHalfClose",
+                exc_info=err,
+                extra=self._log_extra("ces_halfclose_error", None),
+            )
+            return False
+
+    async def _send_audio_legacy(self, chunk: bytes) -> None:
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "CESWS: send_audio: Received MULAW audio",
@@ -1352,16 +1489,7 @@ class CesWebSocketBackend:
                 error_type="AUDIO_SEND_FAILURE",
             ) from err
 
-    async def send_dtmf(self, digit: str) -> None:
-        """Sends one DTMF digit.
-
-        Args:
-          digit: The digit, as received from Genesys.
-
-        Raises:
-          BackendSendError: The send failed for a reason other than the
-            connection having closed.
-        """
+    async def _send_dtmf_legacy(self, digit: str) -> None:
         redacted_digit = redaction.redact_value(digit)
         logger.info(
             "Attempting to send DTMF",
@@ -1408,46 +1536,12 @@ class CesWebSocketBackend:
             extra=self._log_extra("ces_send_dtmf", {"digit": redacted_digit}),
         )
 
-    async def send_event(self, name: str) -> None:
-        """Sends a named event; failures are logged, not raised.
-
-        Args:
-          name: The event name.
-        """
-        logger.info(
-            "Attempting to send '%s' event to CES",
-            name,
-            extra=self._log_extra("ces_send_event", None),
-        )
-        if not self.is_connected():
-            logger.warning(
-                "Cannot send event, CES WS not connected",
-                extra=self._log_extra("ces_send_event_skip", None),
-            )
-            return
-        event_message = {"realtimeInput": {"event": {"event": name}}}
-        try:
-            await self._websocket.send(json.dumps(event_message))
-        except Exception:  # pylint: disable=broad-exception-caught
-            logger.error(
-                "Error sending '%s' event to CES",
-                name,
-                exc_info=True,
-                extra=self._log_extra("ces_send_event_error", None),
-            )
-            return
-        logger.info(
-            "Sent '%s' event to CES",
-            name,
-            extra=self._log_extra("ces_send_event_success", event_message),
-        )
-
     async def send_half_close(self) -> None:
-        """Sends the `clientHalfClose` frame.
+        """Sends the `clientHalfClose` frame within `CLOSE_TIMEOUT_S`.
 
-        CES ignores this frame apart from resetting its idle timer; closing
-        the socket is the real half-close. It is kept until validation run
-        V1 confirms it can be removed.
+        Contract: in=none; out=None; state=read-only; effects=bounded
+        clientHalfClose send (aborts on timeout/error); idempotency=idempotent;
+        errors=none (never raises).
         """
         if not self.is_connected():
             return
@@ -1455,14 +1549,9 @@ class CesWebSocketBackend:
             "Sending clientHalfClose to CES",
             extra=self._log_extra("ces_send_halfclose", None),
         )
-        try:
-            await self._websocket.send(json.dumps({"clientHalfClose": True}))
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            logger.error(
-                "Error sending clientHalfClose: %s",
-                err,
-                extra=self._log_extra("ces_halfclose_error", None),
-            )
+        socket = self._resolve_event_socket()
+        if socket is not None:
+            await self._send_half_close_on(socket)
 
     async def receive(self) -> base.BackendEvent | None:
         """Pulls the next translated event from the bounded queue, or None.
