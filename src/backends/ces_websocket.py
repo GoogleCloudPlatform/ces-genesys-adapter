@@ -16,6 +16,7 @@
 
 import asyncio
 import base64
+import binascii
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 import dataclasses
 import enum
@@ -302,6 +303,41 @@ def close_sys_error(code: int, reason: str) -> str | None:
     return None
 
 
+_GOAWAY_ERR = base.BackendError(outcome=base.Outcome.ROLLOVER)
+_SIGNAL_SPECS: Mapping[str, tuple[str, base.BackendEvent]] = {
+    "interruptionSignal": ("ces_recv_interruption", base.BargeIn()),
+    "goAway": ("ces_recv_goaway", _GOAWAY_ERR),
+}
+
+
+def _count_dtmf_digits(dtmf_payload: Any) -> int:
+    """Counts agent DTMF digits without retaining or logging digit values."""
+    if isinstance(dtmf_payload, Mapping):
+        return _count_dtmf_digits(
+            dtmf_payload.get("digits", dtmf_payload.get("digit"))
+        )
+    return (
+        len(dtmf_payload) if isinstance(dtmf_payload, (str, list, tuple)) else 0
+    )
+
+
+def _sanitize_end_session_for_log(end: Mapping[str, Any]) -> dict[str, Any]:
+    """Copies `endSession` without `metadata.params` output-variable values."""
+    safe = {k: v for k, v in end.items() if k != "params"}
+    meta = safe.get("metadata")
+    if isinstance(meta, Mapping):
+        safe["metadata"] = {k: v for k, v in meta.items() if k != "params"}
+    return safe
+
+
+def _extract_end_session(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Returns top-level or nested `endSession` mapping, if present."""
+    end = data.get("endSession")
+    if end is None and isinstance(data.get("sessionOutput"), Mapping):
+        end = data["sessionOutput"].get("endSession")
+    return end if isinstance(end, Mapping) else None
+
+
 def is_transient_open_error(err: Exception) -> bool:
     """Returns whether a connect or setup failure is worth retrying.
 
@@ -498,6 +534,134 @@ class CesWebSocketBackend:
             ),
         )
         raise base.BackendInputError(field, rule_message, caller_info)
+
+    def _translate_frame_events(
+        self, data: Mapping[str, Any]
+    ) -> list[base.BackendEvent]:
+        """Translates one CES JSON frame into ordered domain events."""
+        if not isinstance(data, Mapping):
+            self._log(logging.WARNING, "ces_recv_unhandled")
+            return []
+        events: list[base.BackendEvent] = []
+        handled = self._translate_signal(data, "interruptionSignal", events)
+        handled = self._translate_session_output(data, events) or handled
+        handled = self._translate_end_session(data, events) or handled
+        handled = self._translate_signal(data, "goAway", events) or handled
+        if not handled and "recognitionResult" not in data:
+            self._log_unmatched_frame(data)
+        return events
+
+    def _log(
+        self, level: int, log_type: str, data: Mapping[str, Any] | None = None
+    ) -> None:
+        """Emits a structured CES event record through `self._log_extra`."""
+        if logger.isEnabledFor(level):
+            logger.log(level, log_type, extra=self._log_extra(log_type, data))
+
+    def _translate_signal(
+        self, data: Mapping[str, Any], key: str, events: list[base.BackendEvent]
+    ) -> bool:
+        """Handles top-level `interruptionSignal` or `goAway` frame."""
+        if key not in data:
+            return False
+        log_type, event = _SIGNAL_SPECS[key]
+        self._log(logging.INFO, log_type)
+        events.append(event)
+        return True
+
+    def _translate_session_output(
+        self, data: Mapping[str, Any], events: list[base.BackendEvent]
+    ) -> bool:
+        """Translates `sessionOutput` media, DTMF, text, and turn flags."""
+        out = data.get("sessionOutput")
+        if not isinstance(out, Mapping):
+            return False
+        media = self._translate_audio(out, events)
+        payload = out.get("payload")
+        if isinstance(payload, Mapping) and "dtmf" in payload:
+            self._log_agent_dtmf(payload["dtmf"])
+            media = True
+        return self._translate_session_text(out, events) or media
+
+    def _translate_audio(
+        self, out: Mapping[str, Any], events: list[base.BackendEvent]
+    ) -> bool:
+        """Decodes `sessionOutput.audio`, logging unhandled on bad base64."""
+        raw = out.get("audio")
+        if raw is None:
+            return False
+        try:
+            audio = base64.b64decode(raw, validate=True)
+        except (binascii.Error, TypeError, ValueError):
+            self._log(logging.WARNING, "ces_recv_unhandled")
+            return True
+        self._log(logging.DEBUG, "ces_recv_audio", {"audio_size": len(audio)})
+        events.append(base.AudioOut(audio))
+        return True
+
+    def _translate_session_text(
+        self, out: Mapping[str, Any], events: list[base.BackendEvent]
+    ) -> bool:
+        """Translates `sessionOutput.text` and `sessionOutput.turnCompleted`."""
+        handled = False
+        if out.get("text") is not None:
+            text = out["text"]
+            redacted = redaction.redact(text)
+            self._log(logging.INFO, "ces_recv_text", {"text": redacted})
+            events.append(base.AgentText(text))
+            handled = True
+        if out.get("turnCompleted"):
+            events.append(base.TurnComplete())
+            return True
+        return handled
+
+    def _translate_end_session(
+        self, data: Mapping[str, Any], events: list[base.BackendEvent]
+    ) -> bool:
+        """Translates top-level or nested `sessionOutput.endSession`."""
+        end = _extract_end_session(data)
+        if end is None:
+            return False
+        body = {
+            "session_escalated": self._extract_session_escalated(end),
+            "data": redaction.redact_value(_sanitize_end_session_for_log(end)),
+        }
+        self._log(logging.INFO, "ces_recv_endsession", body)
+        meta = end.get("metadata")
+        raw = meta.get("params") if isinstance(meta, Mapping) else {}
+        flat = base.flatten_telephony_payload(
+            raw if isinstance(raw, Mapping) else {}
+        )
+        events.append(
+            base.EndOfInteraction(flat, kind=base.classify_ces_end_kind(flat))
+        )
+        return True
+
+    def _log_unmatched_frame(self, data: Mapping[str, Any]) -> None:
+        """Logs unmatched CES frames except silently ignored recognitions."""
+        is_out = data.get("sessionOutput") is not None
+        lvl = logging.DEBUG if is_out else logging.WARNING
+        kind = "ces_recv_sessionoutput" if is_out else "ces_recv_unhandled"
+        self._log(lvl, kind, {"data": redaction.redact(dict(data))})
+
+    def _log_agent_dtmf(self, dtmf_payload: Any) -> None:
+        """Logs `ces_recv_agent_dtmf` digit count without logging digits."""
+        cnt = _count_dtmf_digits(dtmf_payload)
+        self._log(logging.INFO, "ces_recv_agent_dtmf", {"digit_count": cnt})
+
+    @staticmethod
+    def _extract_session_escalated(
+        end_session: Mapping[str, Any],
+    ) -> bool | None:
+        """Extracts bool `session_escalated` from metadata or top-level flag."""
+        meta = end_session.get("metadata")
+        esc = (
+            meta.get("session_escalated") if isinstance(meta, Mapping) else None
+        )
+        if isinstance(esc, bool):
+            return esc
+        top = end_session.get("sessionEscalated")
+        return top if isinstance(top, bool) else None
 
     async def open(
         self,

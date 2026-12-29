@@ -14,11 +14,33 @@
 
 """Tests for frame translation, payload flattening, and output variable caps."""
 
+# pylint: disable=protected-access
+
+import dataclasses
 import json
 
 import pytest
 
+from src import redaction
 from src.backends import base
+from src.backends import ces_websocket
+from tests.fakes import harness
+from tests.fakes import telemetry
+
+
+def _translate(frame):
+    return ces_websocket.CesWebSocketBackend(
+        lambda t, d=None: {"log_type": t, **(d or {})}
+    )._translate_frame_events(frame)
+
+
+@pytest.fixture(name="ces_logs")
+def _ces_logs_fixture(monkeypatch):
+    cfg = dataclasses.replace(redaction.settings, log_unredacted_data=True)
+    monkeypatch.setattr(redaction, "settings", cfg)
+    cap = telemetry.LogCapture("src.backends.ces_websocket").attach()
+    yield cap
+    cap.detach()
 
 
 def _exact_payload_for_bytes(target_bytes: int) -> dict[str, str]:
@@ -136,3 +158,77 @@ def test_classify_ces_end_kind_unit_cases(params, expected):
     """Maps handoff, transfer, and plain endSession params to end_kind."""
     result = base.classify_ces_end_kind(params)
     assert result == expected
+
+
+_P = {"k": "canary"}
+_ES_CASES = [
+    ({"metadata": {"session_escalated": True, "params": _P}}, True),
+    (
+        {
+            "sessionEscalated": True,
+            "metadata": {"session_escalated": False, "params": _P},
+        },
+        False,
+    ),
+    ({"sessionEscalated": True, "metadata": {"params": _P}}, True),
+    ({"metadata": {"session_escalated": "yes", "params": _P}}, None),
+]
+
+
+@pytest.mark.parametrize(("end", "expected"), _ES_CASES)
+def test_ces_recv_endsession_extracts_session_escalated_and_omits_output_values(
+    ces_logs, end, expected
+):
+    """Extracts session_escalated and omits output values even unredacted."""
+    _translate({"endSession": end})
+    ces_logs.verify_events(["ces_recv_endsession"])
+    assert ces_logs.events[-1].record["session_escalated"] is expected
+    harness.verify_log_absent(ces_logs, text="canary")
+
+
+_MULTI_SIGNAL = {
+    "sessionOutput": {
+        "audio": "AQI=",
+        "payload": {"dtmf": "*9#"},
+        "text": "done",
+        "turnCompleted": True,
+        "endSession": {"metadata": {"params": {"k": "v"}}},
+    },
+    "goAway": {},
+}
+
+
+def test_multi_signal_session_output_emits_in_canonical_order(ces_logs):
+    """Emits canonical order and never leaks DTMF digits on goAway."""
+    got = _translate(_MULTI_SIGNAL)
+    assert got == [
+        base.AudioOut(b"\x01\x02"),
+        base.AgentText("done"),
+        base.TurnComplete(),
+        base.EndOfInteraction({"k": "v"}, kind="end"),
+        base.BackendError(outcome=base.Outcome.ROLLOVER),
+    ]
+    ces_logs.verify_events(
+        (
+            "ces_recv_audio",
+            "ces_recv_agent_dtmf",
+            "ces_recv_text",
+            "ces_recv_endsession",
+            "ces_recv_goaway",
+        )
+    )
+    harness.verify_contract_terms(
+        {
+            "digit_count": ces_logs.events[1].record["digit_count"],
+            "dtmf_leaked": "*9#" in str(ces_logs.events),
+        },
+        expected={"digit_count": 3, "dtmf_leaked": False},
+        logs=ces_logs,
+    )
+
+
+@pytest.mark.parametrize("bad", [["x"], {"sessionOutput": {"audio": "abc"}}])
+def test_malformed_frames_log_unhandled_without_raising(ces_logs, bad):
+    """Malformed non-object frames and invalid base64 audio never raise."""
+    assert not _translate(bad)
+    ces_logs.verify_events(["ces_recv_unhandled"])
