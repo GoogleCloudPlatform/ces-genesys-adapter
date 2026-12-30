@@ -18,12 +18,15 @@
 
 import asyncio
 import base64
+import dataclasses
 import json
 import unittest
 from unittest import mock
 
 import pytest
 import websockets
+from websockets import datastructures as ws_headers
+from websockets import http11 as ws_http11
 
 from src import call_session
 from src import genesys_ws
@@ -305,6 +308,302 @@ def test_prepare_ignores_profile_id_without_echo_or_network_io(log_capture):
     )
     assert backend.ces_session_id == f"{_AGENT}/sessions/s2"
     assert backend.agent_session_id == backend.ces_session_id
+
+
+_EX = base.SYS_ERROR_RESOURCE_EXHAUSTED
+_UN = base.SYS_ERROR_UNSUPPORTED_PAYLOAD
+_FA = base.Outcome.FATAL
+_RW = base.Outcome.RESTART_WARN
+
+
+def _http_err(status: int):
+    return websockets.exceptions.InvalidStatus(
+        ws_http11.Response(status, "canary", ws_headers.Headers())
+    )
+
+
+def _ws_close_err(*, code: int, reason: str):
+    return websockets.exceptions.ConnectionClosedError(
+        websockets.frames.Close(code, reason), None
+    )
+
+
+def _open_spec(
+    *,
+    retryable: bool,
+    code: str | None,
+    is_availability_error: bool,
+    sys_error: str | None = None,
+) -> dict:
+    return {
+        "caller_info": base.INFO_SETUP_FAILED,
+        "retryable": retryable,
+        "code": code,
+        "sys_error": sys_error,
+        "is_availability_error": is_availability_error,
+    }
+
+
+@pytest.mark.parametrize(
+    ("err", "expected"),
+    [
+        (
+            ces_websocket._AttemptDeadlineError("canary"),
+            _open_spec(
+                retryable=True,
+                code="DEADLINE_EXCEEDED",
+                is_availability_error=True,
+            ),
+        ),
+        (
+            ces_websocket._AuthFetchError(is_timeout=True),
+            _open_spec(
+                retryable=True,
+                code="DEADLINE_EXCEEDED",
+                is_availability_error=True,
+            ),
+        ),
+        (
+            ces_websocket._AuthFetchError(is_timeout=False),
+            _open_spec(retryable=False, code=None, is_availability_error=False),
+        ),
+        (
+            TimeoutError("canary"),
+            _open_spec(
+                retryable=True,
+                code="connect_timeout",
+                is_availability_error=True,
+            ),
+        ),
+        (
+            OSError("canary"),
+            _open_spec(
+                retryable=True,
+                code="network_error",
+                is_availability_error=True,
+            ),
+        ),
+        (
+            _http_err(429),
+            _open_spec(
+                retryable=True,
+                code="http_429",
+                sys_error=_EX,
+                is_availability_error=False,
+            ),
+        ),
+        (
+            _http_err(503),
+            _open_spec(
+                retryable=True, code="http_503", is_availability_error=True
+            ),
+        ),
+        (
+            _http_err(403),
+            _open_spec(
+                retryable=False, code="http_403", is_availability_error=False
+            ),
+        ),
+        (
+            _ws_close_err(code=1006, reason="canary"),
+            _open_spec(retryable=True, code="1006", is_availability_error=True),
+        ),
+        (
+            _ws_close_err(code=1011, reason="Exhausted"),
+            _open_spec(
+                retryable=True,
+                code="1011",
+                sys_error=_EX,
+                is_availability_error=False,
+            ),
+        ),
+        (
+            _ws_close_err(code=1007, reason="bad"),
+            _open_spec(
+                retryable=False,
+                code="1007",
+                sys_error=_UN,
+                is_availability_error=False,
+            ),
+        ),
+    ],
+)
+def test_open_error_classifier_maps_setup_errors_to_the_fixed_retry_table(
+    err, expected
+):
+    """Maps setup handshake errors to the fixed retry/code table."""
+    got = ces_websocket.CesWebSocketBackend(_log_extra)._classify_open_error(
+        err
+    )
+    assert vars(got) == expected
+    assert "canary" not in str(got)
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _FirstCase:
+    code: int
+    reason: str
+    sys_err: str | None
+    avail: bool
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _CloseCase:
+    code: int
+    reason: str
+    resume: bool
+    sys_err: str | None
+    retry: bool
+    outcome: base.Outcome
+    avail: bool
+
+
+_FIRST_CASES = [
+    _FirstCase(code=1011, reason="Quota EXHAUSTED", sys_err=_EX, avail=False),
+    _FirstCase(code=1006, reason="", sys_err=None, avail=True),
+    _FirstCase(code=1007, reason="bad payload", sys_err=None, avail=False),
+    _FirstCase(code=1000, reason="normal", sys_err=None, avail=False),
+    _FirstCase(
+        code=1011, reason="Service Unavailable", sys_err=None, avail=True
+    ),
+]
+_CLOSE_CASES = [
+    _CloseCase(
+        code=1011,
+        reason="Quota Exhausted",
+        resume=True,
+        sys_err=_EX,
+        retry=True,
+        outcome=_FA,
+        avail=False,
+    ),
+    _CloseCase(
+        code=1007,
+        reason="bad",
+        resume=True,
+        sys_err=_UN,
+        retry=False,
+        outcome=_FA,
+        avail=False,
+    ),
+    _CloseCase(
+        code=1006,
+        reason="",
+        resume=True,
+        sys_err=None,
+        retry=True,
+        outcome=_RW,
+        avail=True,
+    ),
+    _CloseCase(
+        code=1006,
+        reason="",
+        resume=False,
+        sys_err=None,
+        retry=True,
+        outcome=_FA,
+        avail=True,
+    ),
+    _CloseCase(
+        code=1011,
+        reason="Unavailable",
+        resume=True,
+        sys_err=None,
+        retry=True,
+        outcome=_RW,
+        avail=True,
+    ),
+    _CloseCase(
+        code=1011,
+        reason="Deadline",
+        resume=True,
+        sys_err=None,
+        retry=True,
+        outcome=_FA,
+        avail=True,
+    ),
+    _CloseCase(
+        code=1011,
+        reason="internal",
+        resume=True,
+        sys_err=None,
+        retry=False,
+        outcome=_FA,
+        avail=True,
+    ),
+    _CloseCase(
+        code=1000,
+        reason="done",
+        resume=True,
+        sys_err=None,
+        retry=False,
+        outcome=_FA,
+        avail=False,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _FIRST_CASES)
+def test_first_socket_close_maps_quota_and_setup_failures_no_retry(case):
+    """Unconfirmed first-socket closes map to FATAL BackendError."""
+    got = ces_websocket._classify_unconfirmed_first_close(
+        case.code, case.reason
+    )
+    assert got == base.BackendError(
+        str(case.code), case.sys_err, case.avail, base.INFO_SETUP_FAILED, _FA
+    )
+
+
+@pytest.mark.parametrize("case", _FIRST_CASES)
+def test_first_socket_close_maps_quota_and_setup_failures_no_retry_open(case):
+    """Unconfirmed first-socket closes map to non-retryable open error."""
+    err = _ws_close_err(code=case.code, reason=case.reason)
+    got = ces_websocket._first_socket_close_to_open_error(err)
+    assert vars(got) == _open_spec(
+        retryable=False,
+        code=str(case.code),
+        sys_error=case.sys_err,
+        is_availability_error=case.avail,
+    )
+
+
+@pytest.mark.parametrize("case", _CLOSE_CASES)
+def test_confirmed_close_classifiers_match_the_close_code_table(case):
+    """Confirmed close classifier matches the close-code outcome table."""
+    got = ces_websocket._classify_confirmed_close(
+        case.code, case.reason, can_resume=case.resume
+    )
+    assert got == base.BackendError(
+        str(case.code),
+        case.sys_err,
+        case.avail,
+        base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        case.outcome,
+    )
+
+
+@pytest.mark.parametrize("case", _CLOSE_CASES)
+def test_confirmed_close_classifiers_match_the_close_code_table_sys_err(case):
+    """close_sys_error maps quota 1011 and 1007 to SYS_ERROR values."""
+    assert ces_websocket.close_sys_error(case.code, case.reason) == case.sys_err
+
+
+@pytest.mark.parametrize("case", _CLOSE_CASES)
+def test_confirmed_close_classifiers_match_the_close_code_table_retry(case):
+    """is_retryable_rollover_close matches 1006 and retryable 1011 tokens."""
+    assert (
+        ces_websocket.is_retryable_rollover_close(case.code, case.reason)
+        is case.retry
+    )
+
+
+@pytest.mark.parametrize(("code", "level"), [(1000, "INFO"), (1011, "WARNING")])
+def test_log_close_raw_redacts_reason_and_sets_level(log_capture, code, level):
+    """Logs ces_close_raw at INFO/WARNING with raw code and redacted reason."""
+    ces_websocket.CesWebSocketBackend(_log_extra)._log_close_raw(code, "sec-42")
+    log_capture.verify_events(["ces_close_raw"])
+    assert log_capture.events[-1].level == level
+    assert log_capture.events[-1].record["reason"] == "<REDACTED>"
 
 
 if __name__ == "__main__":
