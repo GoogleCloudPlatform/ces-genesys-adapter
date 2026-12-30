@@ -48,6 +48,10 @@ _ABNORMAL_CLOSE_CODE = 1006
 _DEPLOYMENT_PATH_SEGMENTS = 8
 _MAX_RESOURCE_PATH_LEN = 512
 _RETRYABLE_1011_TOKENS = ("exhausted", "unavailable", "deadline")
+_VALID_ROLLOVER_OUTCOMES = frozenset(
+    {"retrying", "confirmed", "failed", "exhausted", "cancelled"}
+)
+_VALID_ROLLOVER_CAUSES = frozenset({"goaway", "abrupt"})
 _ALLOWED_CES_HOSTS = frozenset(
     {
         "ces.googleapis.com",
@@ -112,6 +116,50 @@ class CesBackendDeps:
     jitter: Callable[[float], float] | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class RolloverLogRecord:
+    """Structured fields for one `ces_goaway_rollover` attempt log event.
+
+    Invariants:
+      - `outcome` in `{retrying, confirmed, failed, exhausted, cancelled}`.
+      - `cause` in `{goaway, abrupt}`; `status` is non-empty.
+      - `attempt >= 1`, `duration_ms >= 0`, `gap_ms` is None unless confirmed
+        (and `>= 0` when set).
+    """
+
+    outcome: str
+    status: str
+    cause: str
+    attempt: int
+    duration_ms: int
+    gap_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        """Enforces schema and numeric invariants; raises `ValueError`."""
+        _check_rollover_enums(self)
+        _check_rollover_numbers(self)
+
+
+def _check_rollover_enums(record: RolloverLogRecord) -> None:
+    """Validates `outcome`, `cause`, and non-empty `status`."""
+    if record.outcome not in _VALID_ROLLOVER_OUTCOMES:
+        raise ValueError(f"Invalid rollover outcome: {record.outcome!r}")
+    if record.cause not in _VALID_ROLLOVER_CAUSES:
+        raise ValueError(f"Invalid rollover cause: {record.cause!r}")
+    if not record.status:
+        raise ValueError("Rollover status must be non-empty")
+
+
+def _check_rollover_numbers(record: RolloverLogRecord) -> None:
+    """Validates `attempt`, `duration_ms`, and `gap_ms` bounds."""
+    if record.attempt < 1 or record.duration_ms < 0:
+        raise ValueError("Invalid attempt or duration_ms")
+    if record.gap_ms is not None and record.outcome != "confirmed":
+        raise ValueError("gap_ms is allowed only when outcome is confirmed")
+    if record.gap_ms is not None and record.gap_ms < 0:
+        raise ValueError("gap_ms must be non-negative")
+
+
 class _SocketRole(enum.Enum):
     """Lifecycle role of one CES WebSocket slot."""
 
@@ -126,6 +174,37 @@ class _CloseInfo:
     code: int
     reason: str
     fatal: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class _RolloverFailure:
+    """Classified failure metadata carried across serialized rollover steps."""
+
+    code: str | None
+    sys_error: str | None
+    is_availability_error: bool
+    status: str
+    caller_info: str = base.INFO_SESSION_ENDED_UNEXPECTEDLY
+
+    def to_open_error(self) -> base.BackendOpenError:
+        """Converts to a terminal non-retryable `BackendOpenError`."""
+        return base.BackendOpenError(
+            self.caller_info,
+            retryable=False,
+            code=self.code,
+            sys_error=self.sys_error,
+            is_availability_error=self.is_availability_error,
+        )
+
+    def to_backend_error(self, outcome: base.Outcome) -> base.BackendError:
+        """Converts to a `BackendError` carrying `outcome`."""
+        return base.BackendError(
+            code=self.code,
+            sys_error=self.sys_error,
+            is_availability_error=self.is_availability_error,
+            caller_info=self.caller_info,
+            outcome=outcome,
+        )
 
 
 class _AuthFetchError(Exception):
@@ -206,6 +285,77 @@ class _SocketSlot:
     def mark_retired(self) -> None:
         """Marks slot retired monotonically once, suppressing queue writes."""
         self.retired = True
+
+
+@dataclasses.dataclass
+class _RolloverState:
+    """Attempt window and replay cursor spanning serialized rollover retries.
+
+    Invariants:
+      - `active` holds iff `started_at is not None`.
+      - `0 <= attempt <= ROLLOVER_MAX_ATTEMPTS`; `cause` in `{goaway, abrupt}`.
+      - `replayed_audio_bytes >= 0` and `replayed_dtmf_count >= 0`.
+    """
+
+    active: bool = False
+    started_at: float | None = None
+    attempt: int = 0
+    cause: str = "goaway"
+    last_failure: _RolloverFailure | None = None
+    replaying: bool = False
+    replayed_audio_bytes: int = 0
+    replayed_dtmf_count: int = 0
+
+    def __post_init__(self) -> None:
+        """Enforces rollover state invariants at construction."""
+        if self.active != (self.started_at is not None):
+            raise ValueError("active must match started_at presence")
+        if self.cause not in _VALID_ROLLOVER_CAUSES:
+            raise ValueError(f"Invalid rollover cause: {self.cause!r}")
+        if (
+            not 0 <= self.attempt <= ROLLOVER_MAX_ATTEMPTS
+            or self.replayed_audio_bytes < 0
+            or self.replayed_dtmf_count < 0
+        ):
+            raise ValueError("Rollover counters out of bounds")
+
+    def begin(self, started_at: float, cause: str) -> None:
+        """Anchors a new 5 s rollover window; raises `ValueError` on cause."""
+        if cause not in _VALID_ROLLOVER_CAUSES:
+            raise ValueError(f"Invalid rollover cause: {cause!r}")
+        self.active = True
+        self.started_at = started_at
+        self.attempt = 0
+        self.cause = cause
+        self.last_failure = None
+
+    def next_attempt(self) -> int:
+        """Increments and returns attempt count within rollover budget."""
+        if not self.active or self.attempt >= ROLLOVER_MAX_ATTEMPTS:
+            raise ValueError("Cannot advance rollover attempt past budget")
+        self.attempt += 1
+        return self.attempt
+
+    def reset(self) -> None:
+        """Clears rollover state after confirm, exhaustion, fail, or cancel."""
+        self.active = False
+        self.started_at = None
+        self.attempt = 0
+        self.cause = "goaway"
+        self.last_failure = None
+        self.end_replay()
+
+    def begin_replay(self) -> None:
+        """Starts tracking replayed prefix counts for mid-replay confirm."""
+        self.replaying = True
+        self.replayed_audio_bytes = 0
+        self.replayed_dtmf_count = 0
+
+    def end_replay(self) -> None:
+        """Stops tracking replayed prefix counts."""
+        self.replaying = False
+        self.replayed_audio_bytes = 0
+        self.replayed_dtmf_count = 0
 
 
 @dataclasses.dataclass
@@ -393,6 +543,36 @@ def _classify_confirmed_close(
         is_availability_error=is_abrupt or code == 1011,
         caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
         outcome=outcome,
+    )
+
+
+def _failure_from_close(code: int, reason: str) -> _RolloverFailure:
+    """Builds rollover failure metadata for an unconfirmed replacement close."""
+    sys_err = close_sys_error(code, reason)
+    is_avail = code in (_ABNORMAL_CLOSE_CODE, 1011) and sys_err is None
+    return _RolloverFailure(
+        code=str(code),
+        sys_error=sys_err,
+        is_availability_error=is_avail,
+        status=str(code),
+    )
+
+
+_INTERNAL_ROLLOVER_FAILURE = _RolloverFailure(
+    code="INTERNAL",
+    sys_error=None,
+    is_availability_error=False,
+    status="INTERNAL",
+)
+
+
+def _failure_from_open_error(err: base.BackendOpenError) -> _RolloverFailure:
+    """Builds rollover failure metadata from a handshake `BackendOpenError`."""
+    return _RolloverFailure(
+        code=err.code,
+        sys_error=err.sys_error,
+        is_availability_error=err.is_availability_error,
+        status=err.code or "auth_error",
     )
 
 
