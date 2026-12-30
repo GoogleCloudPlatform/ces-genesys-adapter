@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ces-genesys-adapter/contracts/log_events.schema.json",
+  "title": "Structured Adapter Log Events",
+  "type": "object",
+  "required": ["message", "severity", "timestamp", "logger", "log_type"],
+  "properties": {
+    "message": {"type": "string"},
+    "severity": {"enum": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]},
+    "timestamp": {"type": "string"},
+    "logger": {"type": "string"},
+    "log_type": {"type": "string"},
+    "connectivity_mode": {"enum": ["ces", "dialogflow", null]},
+    "adapter_session_id": {"type": ["string", "null"]},
+    "genesys_conv_id": {"type": ["string", "null"]},
+    "agent_session_id": {"type": ["string", "null"]},
+    "ces_session_id": {"type": ["string", "null"]},
+    "genesys_session_id": {"type": ["string", "null"]},
+    "server_seq": {"type": ["integer", "null"]},
+    "client_seq": {"type": ["integer", "null"]}
+  },
+  "$defs": {
+    "event_schemas": {
+      "ces_close_raw": {
+        "required": ["code", "reason"],
+        "properties": {
+          "code": {"type": "integer"},
+          "reason": {"type": "string", "x-class": "content"}
+        }
+      },
+      "ces_goaway_rollover": {
+        "required": ["outcome", "status", "cause", "attempt", "duration_ms", "gap_ms"],
+        "properties": {
+          "outcome": {"enum": ["retrying", "confirmed", "failed", "exhausted", "cancelled"]},
+          "status": {"type": "string"},
+          "cause": {"enum": ["goaway", "abrupt"]},
+          "attempt": {"type": "integer", "minimum": 1},
+          "duration_ms": {"type": "integer", "minimum": 0},
+          "gap_ms": {"type": ["integer", "null"], "minimum": 0}
+        }
+      },
+      "backend_open_retry": {
+        "required": ["attempt", "code", "error"],
+        "properties": {
+          "attempt": {"type": "integer", "minimum": 1},
+          "code": {"type": ["string", "null"]},
+          "error": {"type": ["string", "null"], "x-class": "content"}
+        }
+      },
+      "call_end": {
+        "required": ["cause", "code", "sys_error", "duration_ms", "setup_ms", "agent_idle_ms", "end_kind"],
+        "properties": {
+          "cause": {
+            "enum": [
+              "agent_end", "duration_limit", "instance_shutdown", "caller_close",
+              "genesys_drop", "probe", "backend_error", "setup_error",
+              "invalid_input", "no_media", "no_open"
+            ]
+          },
+          "code": {"type": ["string", "null"]},
+          "sys_error": {
+            "enum": [
+              "CES_RESOURCE_EXHAUSTED", "CES_UNSUPPORTED_PAYLOAD",
+              "CALL_DURATION_LIMIT", "INSTANCE_SHUTDOWN", null
+            ]
+          },
+          "duration_ms": {"type": "integer", "minimum": 0},
+          "setup_ms": {"type": ["integer", "null"], "minimum": 0},
+          "agent_idle_ms": {"type": ["integer", "null"], "minimum": 0},
+          "end_kind": {"enum": ["end", "handoff", "transfer", null]}
+        }
+      },
+      "instance_shutdown": {
+        "required": ["open_calls"],
+        "properties": {"open_calls": {"type": "integer", "minimum": 0}}
+      },
+      "shutdown": {
+        "required": [],
+        "properties": {
+          "timed_out_calls": {"type": "integer", "minimum": 1},
+          "exc_type": {"type": "string"}
+        }
+      },
+      "upgrade_rejected": {
+        "required": ["reason"],
+        "properties": {"reason": {"enum": ["container_draining", "auth_health_failed"]}}
+      },
+      "readiness_change": {
+        "required": ["ready", "unhealthy_reason"],
+        "properties": {
+          "ready": {"type": "boolean"},
+          "unhealthy_reason": {"type": ["string", "null"]}
+        }
+      },
+      "input_buffer_dropped": {
+        "required": ["buffer", "dropped_bytes"],
+        "properties": {
+          "buffer": {"enum": ["rolling", "kept"]},
+          "dropped_bytes": {"type": "integer", "minimum": 1}
+        }
+      },
+      "detached_task_dropped": {
+        "required": ["cap"],
+        "properties": {"cap": {"type": "integer", "const": 200}}
+      },
+      "detached_task_error": {
+        "required": ["task_name", "exc_type"],
+        "properties": {
+          "task_name": {
+            "enum": ["agent_end_finish", "duration_limit_finish", "hangup_finish"]
+          },
+          "exc_type": {"type": "string"}
+        }
+      },
+      "output_variables_truncated": {
+        "required": ["dropped_count", "dropped_keys", "keys_truncated"],
+        "properties": {
+          "dropped_count": {"type": "integer", "minimum": 1},
+          "dropped_keys": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}},
+          "keys_truncated": {"type": "boolean"}
+        }
+      },
+      "ces_recv_agent_dtmf": {
+        "required": ["digit_count"],
+        "properties": {"digit_count": {"type": "integer", "minimum": 0}}
+      },
+      "ces_recv_endsession": {
+        "required": ["session_escalated"],
+        "properties": {
+          "session_escalated": {"type": ["boolean", "null"]},
+          "data": {"x-class": "content"}
+        }
+      },
+      "input_ignored": {
+        "required": ["field", "reason"],
+        "properties": {"field": {"type": "string"}, "reason": {"type": "string"}}
+      },
+      "input_error": {
+        "required": ["field", "error"],
+        "properties": {"field": {"type": "string"}, "error": {"type": "string"}}
+      },
+      "genesys_unexpected_message": {
+        "required": ["message_type", "state"],
+        "properties": {
+          "message_type": {"type": "string", "maxLength": 64},
+          "state": {"enum": ["opening", "active", "rolling", "ending", "hanging_up", "closed"]}
+        }
+      },
+      "genesys_recv_error": {
+        "required": ["code", "keys", "bytes"],
+        "properties": {
+          "code": {"type": ["integer", "null"]},
+          "keys": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 128}},
+          "bytes": {"type": "integer", "minimum": 0},
+          "keys_truncated": {"type": "boolean"},
+          "data": {"x-class": "content"}
+        }
+      },
+      "ces_pacer_prime": {
+        "required": ["chunk_size", "first_audio_ms"],
+        "properties": {
+          "chunk_size": {"type": "integer", "minimum": 0},
+          "first_audio_ms": {"type": ["integer", "null"], "minimum": 0}
+        }
+      },
+      "ces_recv_interruption_clear": {
+        "required": ["cleared_queue_chunks", "cleared_buffer_bytes", "epoch", "purge_ms"],
+        "properties": {
+          "cleared_queue_chunks": {"type": "integer", "minimum": 0},
+          "cleared_buffer_bytes": {"type": "integer", "minimum": 0},
+          "epoch": {"type": "integer", "minimum": 1},
+          "purge_ms": {"type": "integer", "minimum": 0}
+        }
+      },
+      "pacer_underrun": {
+        "required": ["gap_ms"],
+        "properties": {"gap_ms": {"type": "integer", "minimum": 0}}
+      }
+    }
+  }
+}
