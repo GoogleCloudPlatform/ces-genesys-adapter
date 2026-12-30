@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 # How long a caller hang-up waits for the backend to finish its turn.
 HANGUP_WRAPUP_TIMEOUT_S = 5.0
+# Longest total drain of queued agent audio before `disconnect`.
+PACER_DRAIN_TIMEOUT_S = 25.0
 # Longest wait for agent audio to finish playing before `disconnect`.
 PLAYBACK_DRAIN_CAP_S = 1.5
 
@@ -605,8 +607,13 @@ class CallSession:
         if is_availability_error:
             health.health_checker.record_ces_event(0.0, is_error=True)
 
+    async def _cancel_active_rollover_for_end(self) -> None:
+        """Cancels active rollover (no-op until rollover lands)."""
+        return
+
     async def _cancel_tasks_for_ending(self) -> None:
-        """Cancels duration timer, silence, and listener tasks."""
+        """Cancels rollover, duration timer, silence, and listener tasks."""
+        await self._cancel_active_rollover_for_end()
         await _cancel_tasks(
             (
                 self._teardown.duration_task,
@@ -1060,6 +1067,71 @@ class CallSession:
             return True
         return await handler(self, event)
 
+    async def _drain_for_ending(self) -> bool:
+        """Drains final agent audio; returns False if preempted by shutdown."""
+        if self._teardown.shutdown_preempted:
+            return False
+        self._teardown.drain_task = asyncio.current_task()
+        try:
+            await self._drain_while_discarding_events()
+        except asyncio.CancelledError:
+            if not self._teardown.shutdown_preempted:
+                raise
+        finally:
+            self._teardown.drain_task = None
+        self._teardown.ending_drain_done = not self._teardown.shutdown_preempted
+        return self._teardown.ending_drain_done
+
+    async def _drain_while_discarding_events(self) -> None:
+        """Drains final audio while reading and dropping backend events.
+
+        Reading keeps the backend's receive queue from filling, so its
+        transport keeps reading keepalive replies through the drain.
+        """
+        discard_task = asyncio.create_task(self._discard_backend_events())
+        try:
+            await self._drain_pacer_for_end()
+        finally:
+            await _cancel_tasks((discard_task,))
+
+    async def _discard_backend_events(self) -> None:
+        """Reads and drops backend events until the stream ends."""
+        while await self._backend.receive() is not None:
+            pass
+
+    async def _drain_pacer_for_end(self) -> None:
+        """Drains final agent audio up to 25 s / 1.5 s playout cap."""
+        await self._pacer.drain_and_wait(
+            PLAYBACK_DRAIN_CAP_S,
+            total_timeout_s=PACER_DRAIN_TIMEOUT_S,
+            sleep=self._clock.sleep,
+        )
+
+    async def _handle_barge_in_v2(self, event: base.BargeIn) -> bool:
+        """Clears pacer on barge-in (even while ROLLING) and notifies peer."""
+        self._timing.turn_first_audio_at = None
+        self._pacer.clear_for_barge_in(event.received_at)
+        if not self._genesys.disconnect_initiated:
+            await self._genesys.send_barge_in()
+        return True
+
+    async def _handle_audio_out_v2(self, event: base.AudioOut) -> bool:
+        """Updates agent-activity timestamps and enqueues outbound audio."""
+        now = self._clock.now()
+        self._timing.last_agent_activity_at = now
+        if self._timing.turn_first_audio_at is None:
+            self._timing.turn_first_audio_at = now
+            self._pacer.record_turn_first_audio(now)
+        self._pacer.enqueue(event.audio)
+        return True
+
+    async def _handle_turn_complete_v2(self, event: base.TurnComplete) -> bool:
+        """Resets per-turn audio marker and notifies outbound pacer."""
+        del event
+        self._timing.turn_first_audio_at = None
+        self._pacer.on_turn_complete()
+        return True
+
     async def _handle_stream_ended_v2(self, event: base.StreamEnded) -> bool:
         """Routes unexpected v2 stream closure to fatal teardown."""
         if not self._is_end_pending():
@@ -1079,6 +1151,9 @@ class CallSession:
         type[Any],
         Callable[["CallSession", Any], Coroutine[Any, Any, bool]],
     ] = {
+        base.BargeIn: _handle_barge_in_v2,
+        base.AudioOut: _handle_audio_out_v2,
+        base.TurnComplete: _handle_turn_complete_v2,
         base.StreamEnded: _handle_stream_ended_v2,
         base.BackendError: _handle_backend_error,
     }
@@ -1220,25 +1295,28 @@ class CallSession:
         return flushed
 
     def on_playback_completed(self) -> None:
-        """Records that Genesys finished playing the agent audio sent."""
+        """Records Genesys `playback_completed`; idempotent, no state change."""
         self._pacer.on_playback_completed()
 
     async def stop_audio(self) -> None:
-        """Stops sending agent audio to Genesys (before `closed`, TC-7.2)."""
+        """Stops outbound agent audio before `closed`; idempotent, no errors."""
         await self._pacer.stop()
 
     def pause(self) -> None:
-        """Starts the silence keepalive while Genesys is paused (TC-3.2).
+        """Starts 20 ms silence keepalive while active; idempotent.
 
-        The backend needs continuous audio: CES ends an idle session after
-        30 s, and Dialogflow expects continuous input.
+        Contract: inputs none; outputs None; allowed paths no state change
+        (no-op in ENDING/HANGING_UP/CLOSED); effects spawns silence loop;
+        idempotent; errors none.
         """
+        if self._state in _TERMINAL_OR_ENDING_STATES:
+            return
         if self._silence_task is None or self._silence_task.done():
             self._silence_task = asyncio.create_task(self._send_silence())
 
     async def resume(self) -> None:
-        """Stops the silence keepalive."""
-        await _cancel_and_wait(self._silence_task)
+        """Cancels silence keepalive; idempotent, no state change, no errors."""
+        await _cancel_tasks((self._silence_task,))
         self._silence_task = None
 
     async def _send_silence(self) -> None:
@@ -1253,7 +1331,8 @@ class CallSession:
             await asyncio.sleep(max(0.0, delay_s))
 
     async def _cancel_tasks_for_hangup(self) -> None:
-        """Cancels setup, duration, silence, and listener tasks."""
+        """Cancels setup, rollover, duration, silence, and listener tasks."""
+        await self._cancel_active_rollover_for_end()
         await _cancel_tasks(
             (
                 self._teardown.setup_task,
