@@ -97,6 +97,11 @@ class OutboundPacer:
         """Chunks waiting in the queue."""
         return self._queue.qsize()
 
+    @property
+    def is_running(self) -> bool:
+        """Whether the pacer send loop task is currently running."""
+        return self._task is not None and not self._task.done()
+
     def start(self) -> None:
         """Starts the send loop as a task."""
         self._task = asyncio.create_task(self.run())
