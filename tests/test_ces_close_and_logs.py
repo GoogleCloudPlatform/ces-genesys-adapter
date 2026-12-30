@@ -595,3 +595,127 @@ async def test_setup_http_403_fails_fast_without_retry():
     harness.verify_contract_terms(
         {**out, "connect_calls": calls[0]}, expected=want, logs=logs
     )
+
+
+async def _run_open_v2(*, connect=None, iv=None, step_s: float = 0.0):
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2(connect=connect)
+        await h.exchange(
+            harness.open_frame(iv=iv), until="opened", step_s=step_s
+        )
+        evs = h.logs.events
+        out = {
+            **h.call_outcome(),
+            "ignored": [
+                e.record.get("field")
+                for e in evs
+                if e.log_type == "input_ignored"
+            ],
+            "attempts": [
+                e.record.get("attempt")
+                for e in evs
+                if e.log_type == "backend_open_retry"
+            ],
+        }
+        return out, h.logs
+
+
+def _flaky_connect():
+    calls = [0]
+
+    async def dial(uri: str, **kw):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise _http_err(503)
+        if calls[0] == 2:
+            raise TimeoutError("connect timed out")
+        return await websockets.connect(uri, **kw)
+
+    return dial, calls
+
+
+@pytest.mark.asyncio
+async def test_ces_prepare_ignores_conversation_profile_id_no_value_echo():
+    """CES prepare ignores _conversation_profile_id without echoing value."""
+    iv = {"_deployment_id": _DEPLOY, "_conversation_profile_id": "secret-prof"}
+    out, logs = await _run_open_v2(iv=iv)
+    logs.verify_events(["input_ignored", "genesys_open"])
+    harness.verify_contract_terms(
+        out,
+        expected=dict(
+            opened=1, warnings=0, ignored=["_conversation_profile_id"]
+        ),
+        logs=logs,
+    )
+    harness.verify_log_absent(logs, text="secret-prof")
+
+
+@pytest.mark.asyncio
+async def test_setup_retries_transient_503_and_connect_timeout_then_succeeds():
+    """Transient 503 and connect timeout retry twice then open cleanly."""
+    dial, calls = _flaky_connect()
+    out, logs = await _run_open_v2(connect=dial, step_s=0.25)
+    logs.verify_events(
+        ["backend_open_retry", "backend_open_retry", "genesys_open"]
+    )
+    harness.verify_contract_terms(
+        {**out, "connect_calls": calls[0]},
+        expected=dict(
+            connect_calls=3,
+            opened=1,
+            warnings=2,
+            attempts=[1, 2],
+            retries=["http_503", "connect_timeout"],
+            readiness_events=1,
+            readiness_errors=0,
+        ),
+        logs=logs,
+    )
+
+
+async def _run_unexpected_setup_exception():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        frame = harness.open_frame()
+        frame["parameters"]["inputVariables"] = 123
+        await h.exchange(frame, until="disconnect")
+        await h.wait_until(
+            lambda: any(e.log_type == "genesys_error" for e in h.logs.events)
+        )
+        await h.exchange(harness.close_frame(), until="closed")
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        err_ev = next(e for e in h.logs.events if e.log_type == "genesys_error")
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state.value,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "exc_type": err_ev.record.get("exc_type"),
+            "err_level": err_ev.level,
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_unexpected_setup_exception_sends_fixed_disconnect_and_closes():
+    """Unexpected setup error logs exc_type, disconnects fixed, then closes."""
+    out, logs = await _run_unexpected_setup_exception()
+    logs.verify_events(["genesys_error", "call_end"])
+    harness.verify_log_absent(logs, text="not iterable")
+    want = dict(
+        opened=0,
+        closed=1,
+        disc_reason="error",
+        disc_info=base.INFO_SETUP_FAILED,
+        disc_vars=None,
+        state="closed",
+        end_n=1,
+        end_cause="caller_close",
+        open_calls=0,
+        unregisters=1,
+        exc_type="TypeError",
+        err_level="ERROR",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

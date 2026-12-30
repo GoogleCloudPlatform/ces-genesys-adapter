@@ -23,6 +23,7 @@ from websockets import frames as ws_frames
 from src import call_session
 from src import pacer
 from src import settings
+from src.backends import ces_websocket
 from tests.fakes import harness
 
 
@@ -280,6 +281,66 @@ async def test_hangup_cancel_during_closed_send_closes_and_tears_down():
         open_calls=0,
         unregisters=1,
         event=True,
+        half_close=True,
+        ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_hangup_send_event_fault(monkeypatch):
+    async def fail_event(backend, name: str) -> None:
+        del backend, name
+        raise OSError("secret-event-error")
+
+    monkeypatch.setattr(
+        ces_websocket.CesWebSocketBackend, "send_event", fail_event
+    )
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_call(h)
+        await h.exchange(harness.close_frame(), until="closed")
+        await _wait_end(h)
+        await h.wait_until(
+            lambda: any(
+                e.log_type == "detached_task_error" for e in h.logs.events
+            )
+        )
+        await h.wait_until(
+            lambda: any("clientHalfClose" in m for m in ces.received)
+        )
+        await ces.connection.close(1000, "")
+        await h.wait_until(ces.closed.is_set)
+        err_ev = next(
+            e for e in h.logs.events if e.log_type == "detached_task_error"
+        )
+        out = {
+            **h.call_outcome(),
+            "task_name": err_ev.record.get("task_name"),
+            "exc_type": err_ev.record.get("exc_type"),
+            "err_level": err_ev.level,
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+            "ces_closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_hangup_send_event_fault_logs_exc_type_and_still_finishes(
+    monkeypatch,
+):
+    """Hangup send_event fault logs detached_task_error and still finishes.
+
+    Patches `send_event` because real CES suppresses errors; this guards
+    any backend implementation that breaks the never-raises contract.
+    """
+    out, logs = await _run_hangup_send_event_fault(monkeypatch)
+    logs.verify_events(["call_end", "detached_task_error"])
+    harness.verify_log_absent(logs, text="secret-event-error")
+    want = dict(
+        closed=1,
+        end_cause="caller_close",
+        task_name="hangup_finish",
+        exc_type="OSError",
+        err_level="ERROR",
         half_close=True,
         ces_closed=True,
     )
