@@ -808,21 +808,22 @@ async def test_confirmed_close_after_end_session_emits_stream_ended():
     assert not connected
 
 
+def _drop_1006_transport(gate: asyncio.Event) -> ces_server.FakeCesTransport:
+    async def wait_then_drop() -> str:
+        await gate.wait()
+        raise _ws_close_err(code=1006, reason="")
+
+    return ces_server.FakeCesTransport(on_recv=wait_then_drop)
+
+
 async def _run_confirmed_1006_twice():
     gates = [asyncio.Event(), asyncio.Event()]
-
-    def make_transport(gate: asyncio.Event) -> ces_server.FakeCesTransport:
-        async def wait_then_drop() -> str:
-            await gate.wait()
-            raise _ws_close_err(code=1006, reason="")
-
-        return ces_server.FakeCesTransport(on_recv=wait_then_drop)
-
-    be, clk = _activate_slot(make_transport(gates[0]))
+    be, clk = _activate_slot(_drop_1006_transport(gates[0]))
     await clk.advance(ces_websocket.CONFIRM_QUIET_WINDOW_S)
     gates[0].set()
     ev1 = await asyncio.wait_for(be.receive(), 2.0)
-    be._activate_first_slot(make_transport(gates[1]))
+    be._rollover.reset()
+    be._activate_first_slot(_drop_1006_transport(gates[1]))
     await clk.advance(ces_websocket.CONFIRM_QUIET_WINDOW_S)
     gates[1].set()
     ev2 = await asyncio.wait_for(be.receive(), 2.0)
