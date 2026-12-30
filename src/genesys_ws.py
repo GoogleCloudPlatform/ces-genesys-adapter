@@ -33,6 +33,7 @@ from websockets import protocol
 from src import call_session
 from src import detached_tasks as detached_tasks_lib
 from src import redaction
+from src import settings
 from src.backends import base
 
 logger = logging.getLogger(__name__)
@@ -155,6 +156,14 @@ class GenesysWS:
         self.is_probe = False
         self._selected_media: dict[str, Any] | None = None
         self._teardown_task: asyncio.Task[None] | None = None
+        self._init_setup_state()
+
+    def _init_setup_state(self) -> None:
+        self._open_received = False
+        self._probe_end_emitted = False
+        self._setup_task: asyncio.Task[None] | None = None
+        self._probe_started_at: float | None = None
+        self._probe_opened_at: float | None = None
 
     def _is_v2_mode(self) -> bool:
         """Returns whether this connection runs the v2 `CallSession` path."""
@@ -185,9 +194,25 @@ class GenesysWS:
             extra.update(redaction.redact(dict(data)))
         return extra
 
+    def _build_call_session(self) -> call_session.CallSession:
+        unreg = (
+            (lambda: self._open_calls.unregister(self))
+            if self._open_calls is not None
+            else None
+        )
+        cdeps = call_session.CallDeps(
+            backend_factory=self._backend_factory,
+            detached_tasks=self._detached_tasks,
+            unregister_open_call=unreg,
+            clock=self._clock,
+        )
+        return call_session.CallSession(
+            self, self.adapter_session_id, deps=cdeps
+        )
+
     async def handle_connection(self) -> None:
         """Reads Genesys messages until the connection ends."""
-        self.call = call_session.CallSession(self, self.adapter_session_id)
+        self.call = self._build_call_session()
         try:
             logger.debug(
                 "Genesys WS: Waiting for message...",
@@ -243,6 +268,21 @@ class GenesysWS:
             "Genesys connection loop finished. Cleaning up CES connection.",
             extra=self._log_extra("genesys_connection_cleanup"),
         )
+        if self.is_probe:
+            self._log_probe_call_end()
+            return
+        if (
+            self._is_v2_mode()
+            and self._setup_task is not None
+            and not self._setup_task.done()
+        ):
+            self._teardown_task = _create_detached_task(
+                self._cancel_setup_task()
+            )
+            return
+        self._cleanup_non_probe_finish()
+
+    def _cleanup_non_probe_finish(self) -> None:
         if self._teardown_task and not self._teardown_task.done():
             logger.info(
                 "Background teardown task running asynchronously. Exiting"
@@ -250,8 +290,6 @@ class GenesysWS:
                 extra=self._log_extra("genesys_teardown_running"),
             )
         if not self.disconnect_initiated:
-            # The client went away without `close`: tear down in the
-            # background so the connection slot is released immediately.
             logger.info(
                 "Abrupt client disconnect detected. Triggering graceful"
                 " teardown in background.",
@@ -361,26 +399,115 @@ class GenesysWS:
             reply["parameters"] = dict(parameters)
         return reply
 
-    async def _on_open(self, parameters: Mapping[str, Any]) -> None:
-        self.conversation_id = parameters.get("conversationId")
-        if self.conversation_id == PROBE_CONVERSATION_ID:
-            self.is_probe = True
-            logger.info(
-                "Connection Probe detected (Null UUID). Skipping CES"
-                " connection.",
-                extra=self._log_extra("genesys_probe"),
-            )
+    def _parse_initial_message(self, raw_vars: Mapping[str, Any]) -> Any | None:
+        """Parses optional `_initial_message` JSON, keeping raw on warning."""
+        if "_initial_message" not in raw_vars:
+            return None
+        raw = raw_vars["_initial_message"]
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            data = {"data": redaction.redact_value(str(raw))}
+            extra = self._log_extra("genesys_config_warning", data)
+            logger.warning("Invalid _initial_message JSON", extra=extra)
+            return raw
+
+    def _build_session_start(
+        self, parameters: Mapping[str, Any]
+    ) -> base.SessionStart:
+        """Builds a mode-neutral `SessionStart` from Genesys `open` params."""
+        rv = parameters.get("inputVariables") or {}
+        force = settings.settings.force_adapter_session_id
+        if "_session_id" in rv and not force:
+            sid = str(rv["_session_id"])
+            conv_id = sid
         else:
-            started = await self.call.start(
-                parameters.get("inputVariables"), self.conversation_id
-            )
-            self.conversation_id = self.call.genesys_conv_id
-            if not started:
-                return
-            logger.info(
-                "Genesys session opened", extra=self._log_extra("genesys_open")
-            )
+            conv_id = self.conversation_id
+            default_sid = conv_id or self.adapter_session_id
+            sid = self.adapter_session_id if force else default_sid
+        return base.SessionStart(
+            adapter_session_id=self.adapter_session_id,
+            session_id=sid,
+            genesys_conv_id=conv_id,
+            input_variables=rv,
+            initial_message=self._parse_initial_message(rv),
+        )
+
+    async def _run_setup_task(
+        self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
+    ) -> None:
+        """Runs backend prepare/open off the receive loop so close cancels."""
+        del selected_media
         self._log_custom_config(parameters.get("customConfig"))
+        start = self._build_session_start(parameters)
+        self.conversation_id = start.genesys_conv_id
+        try:
+            if await self.call.start(start):
+                logger.info(
+                    "Genesys session opened",
+                    extra=self._log_extra("genesys_open"),
+                )
+        finally:
+            if self._setup_task is asyncio.current_task():
+                self._setup_task = None
+
+    def _on_setup_task_done(self, task: asyncio.Task[None]) -> None:
+        """Retrieves unexpected setup task exceptions and logs exc_type only."""
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is None:
+            return
+        logger.error(
+            "Unexpected error in setup task",
+            extra=self._log_extra(
+                "genesys_error", {"exc_type": type(exc).__name__}
+            ),
+        )
+
+    async def _cancel_setup_task(self) -> None:
+        """Cancels and awaits an in-flight setup task before backend abort."""
+        task = self._setup_task
+        self._setup_task = None
+        if task is None or task.done() or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.wait((task,))
+
+    def _probe_elapsed_ms(
+        self, start: float | None, end: float | None
+    ) -> int | None:
+        if start is None or end is None:
+            return None
+        return max(0, round((end - start) * 1000))
+
+    def _log_probe_call_end(self) -> None:
+        """Marks probe disconnected and emits one validated `call_end`."""
+        self.disconnect_initiated = True
+        if self._probe_end_emitted:
+            return
+        self._probe_end_emitted = True
+        record = call_session.CallEndRecord(cause="probe")
+        now = self._clock.now()
+        dur = self._probe_elapsed_ms(self._probe_started_at, now) or 0
+        setup_ms = self._probe_elapsed_ms(
+            self._probe_started_at, self._probe_opened_at
+        )
+        fields = {
+            "cause": record.cause,
+            "code": record.code,
+            "sys_error": record.sys_error,
+            "duration_ms": dur,
+            "setup_ms": setup_ms,
+            "agent_idle_ms": None,
+            "end_kind": record.end_kind,
+        }
+        logger.info("Call ended", extra=self._log_extra("call_end", fields))
+
+    def _select_offered_media(
+        self, parameters: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Logs media offer and selects compatible PCMU 8 kHz media."""
         offered_media = parameters.get("media") or []
         selected_media = select_media(offered_media)
         logger.info(
@@ -390,12 +517,69 @@ class GenesysWS:
                 {"offered_media": offered_media, "selected": selected_media},
             ),
         )
+        return selected_media
+
+    async def _on_open(self, parameters: Mapping[str, Any]) -> None:
+        """Orchestrates AudioHook `open`: dedup, media, probe, or setup."""
+        if self._open_received:
+            return
+        self._open_received = True
+        self.conversation_id = parameters.get("conversationId")
+        selected_media = self._select_offered_media(parameters)
         if not selected_media:
-            await self.send_disconnect(
-                "error", "No compatible audio media offered."
-            )
+            await self.send_disconnect("error", base.INFO_NO_COMPATIBLE_MEDIA)
             return
         self._selected_media = selected_media
+        await self._route_open(parameters, selected_media)
+
+    async def _route_open(
+        self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
+    ) -> None:
+        """Routes validated `open` to probe, v2 setup task, or legacy open."""
+        if self.conversation_id == PROBE_CONVERSATION_ID:
+            await self._finish_probe_open(parameters, selected_media)
+            return
+        if self._open_calls is not None:
+            self._open_calls.register(self)
+        if self._is_v2_mode():
+            task = asyncio.create_task(
+                self._run_setup_task(parameters, selected_media)
+            )
+            task.add_done_callback(self._on_setup_task_done)
+            self._setup_task = task
+            return
+        await self._run_legacy_open(parameters, selected_media)
+
+    async def _finish_probe_open(
+        self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
+    ) -> None:
+        """Replies `opened` to a connection probe without opening a backend."""
+        self.is_probe = True
+        self._probe_started_at = self._clock.now()
+        logger.info(
+            "Connection Probe detected (Null UUID). Skipping CES connection.",
+            extra=self._log_extra("genesys_probe"),
+        )
+        self._log_custom_config(parameters.get("customConfig"))
+        await self._send_opened_frame(selected_media)
+        self._probe_opened_at = self._clock.now()
+        if self._open_calls is not None:
+            self._open_calls.unregister(self)
+
+    async def _run_legacy_open(
+        self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
+    ) -> None:
+        """Legacy open path retained until the v2 switchover."""
+        started = await self.call.start(
+            parameters.get("inputVariables"), self.conversation_id
+        )
+        self.conversation_id = self.call.genesys_conv_id
+        if not started:
+            return
+        logger.info(
+            "Genesys session opened", extra=self._log_extra("genesys_open")
+        )
+        self._log_custom_config(parameters.get("customConfig"))
         await self._send_opened_frame(selected_media)
 
     async def send_opened(self) -> None:
@@ -490,32 +674,25 @@ class GenesysWS:
         )
         await self.call.send_dtmf(digit)
 
+    async def _finish_probe_close(self) -> None:
+        """Sends `closed` and emits probe `call_end` on Genesys `close`."""
+        await self.send_closed()
+        self._log_probe_call_end()
+
     async def _on_close(self) -> None:
         logger.info(
             "Received 'close' message from Genesys",
             extra=self._log_extra("genesys_recv_closed"),
         )
-        # No audio may follow `closed` (TC-7.2).
+        if self.is_probe:
+            await self._finish_probe_close()
+            return
+        await self._cancel_setup_task()
         await self.call.stop_audio()
-        if self.disconnect_initiated:
-            logger.info(
-                "Disconnect already initiated by adapter, sending 'closed'"
-                " immediately.",
-                extra=self._log_extra("genesys_close_ack"),
-            )
-        else:
+        if not self.disconnect_initiated:
             self.disconnect_initiated = True
-            # Tear down in the background to free the Cloud Run connection.
             self._teardown_task = _create_detached_task(self.call.hangup())
-        closed_message = self._reply("closed", {})
-        logger.info(
-            "Sending 'closed' message to Genesys",
-            extra=self._log_extra(
-                "genesys_send_closed",
-                {"closed_message": redaction.redact(closed_message)},
-            ),
-        )
-        await self.send_message(closed_message)
+        await self.send_closed()
 
     @staticmethod
     def _build_disconnect_params(
