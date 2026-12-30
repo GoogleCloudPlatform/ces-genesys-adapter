@@ -470,3 +470,128 @@ async def test_genesys_close_during_agent_end_drain_keeps_agent_end(
         timers=0,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_agent_end_tracker_full():
+    h = harness.AdapterTestHarness.ces_default().with_tracker_full(cap=200)
+    async with h:
+        _, ces = await _open_call(h)
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_end(h)
+        drops = [
+            e.record.get("cap")
+            for e in h.logs.events
+            if e.log_type == "detached_task_dropped"
+        ]
+        out = {
+            **h.call_outcome(),
+            "drops": drops,
+            "aborts": h.ces_aborts,
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+        }
+        return out, h.logs
+
+
+async def _run_agent_end_fast_finish():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_call(h)
+        t0 = h.clock.now()
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_end(h)
+        out = {
+            **h.call_outcome(),
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+            "elapsed": h.clock.now() - t0,
+            "ces_closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_agent_end_with_full_detached_task_tracker_falls_back_to_abort():
+    """Agent end at detached-task cap falls back to abort with one warning."""
+    out, logs = await _run_agent_end_tracker_full()
+    logs.verify_events(["call_end", "detached_task_dropped"])
+    want = dict(
+        disc_reason="completed",
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        drops=[200],
+        warnings=1,
+        aborts=1,
+        half_close=False,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_agent_end_finish_closes_immediately_without_half_close_drain():
+    """Agent end closes CES socket immediately without clientHalfClose."""
+    out, logs = await _run_agent_end_fast_finish()
+    logs.verify_events(["call_end"])
+    want = dict(
+        disc_reason="completed",
+        end_cause="agent_end",
+        half_close=False,
+        elapsed=0.0,
+        ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_agent_end_25s_drain_cap(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    h = harness.AdapterTestHarness.ces_default().with_slow_genesys_send("audio")
+    async with h:
+        gws, ces = await _open_call(h)
+        try:
+            await ces.send_audio(8000)
+            await h.wait_until(h.genesys_send_paused.is_set)
+            await ces.send({"endSession": {}})
+            await h.wait_until(
+                lambda: gws.call.pacer.end_of_stream
+                and h.clock.pending_timers >= 1
+            )
+            await h.clock.advance(24.9)
+            for _ in range(20):
+                await h.clock.sleep(0)
+            disc_at_249 = len(h.genesys.messages("disconnect"))
+            state_at_249 = gws.call.state.value
+            await h.clock.advance(0.1)
+            for _ in range(30):
+                await h.clock.sleep(0)
+            disc_at_250 = len(h.genesys.messages("disconnect"))
+            if disc_at_250 == 1:
+                await asyncio.wait_for(ces.closed.wait(), 2.0)
+                await _wait_end(h)
+        finally:
+            h.release_genesys_send()
+        out = {
+            **h.call_outcome(),
+            "disc_at_249": disc_at_249,
+            "state_at_249": state_at_249,
+            "disc_at_250": disc_at_250,
+            "pacer_running": gws.call.pacer.is_running,
+            "ces_closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_agent_end_stalled_audio_hits_25s_cap_not_249s(monkeypatch):
+    """Agent-end drain caps stalled audio at 25.0 s, not 24.9 s."""
+    out, logs = await _run_agent_end_25s_drain_cap(monkeypatch)
+    logs.verify_events(["call_end"])
+    want = dict(
+        disc_at_249=0,
+        state_at_249="ending",
+        disc_at_250=1,
+        disc_reason="completed",
+        end_cause="agent_end",
+        pacer_running=False,
+        ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
