@@ -552,6 +552,9 @@ class CesWebSocketBackend:
         self._active: _SocketSlot | None = None
         self._pending: _SocketSlot | None = None
         self._retire_tasks: dict[asyncio.Task[None], _SocketSlot] = {}
+        # Sockets finish() has detached but not yet torn down; abort() and
+        # finish()'s own `finally` abort whatever is still here.
+        self._finishing: list[_SocketSlot] = []
         self._flags = _LifecycleFlags()
 
     @property
@@ -1045,6 +1048,30 @@ class CesWebSocketBackend:
         if task is not None and task is not asyncio.current_task():
             task.cancel()
 
+    async def _teardown_slot(
+        self, slot: _SocketSlot, *, abort_socket: bool
+    ) -> None:
+        """Retires `slot`, aborts synchronously if requested, cancels tasks."""
+        slot.mark_retired()
+        if abort_socket:
+            _abort_transport(slot.socket)
+        tasks = [t for t in (slot.quiet_task, slot.reader_task) if t]
+        await _cancel_tasks(tasks)
+        if not abort_socket:
+            await self._close_or_abort_socket(slot.socket)
+
+    async def _close_or_abort_socket(self, socket: CesTransport) -> None:
+        """Closes `socket` within `CLOSE_TIMEOUT_S`; aborts on err/cancel."""
+        try:
+            await _await_with_clock_timeout(
+                socket.close(), CLOSE_TIMEOUT_S, self._clock
+            )
+        except asyncio.CancelledError:
+            _abort_transport(socket)
+            raise
+        except Exception:  # pylint: disable=broad-exception-caught
+            _abort_transport(socket)
+
     async def _reader_loop(self, slot: _SocketSlot) -> None:
         """Reads frames from `slot` into the bounded 256-item receive queue."""
         try:
@@ -1201,6 +1228,141 @@ class CesWebSocketBackend:
         if _is_slot_open(self._pending):
             return self._pending
         return None
+
+    async def finish(self) -> None:
+        """Half-closes where applicable, drains up to 5 s, and closes sockets.
+
+        Contract: in=none; out=None; state=_flags, _active, _pending,
+        _finishing; effects=half-close, drain, bounded close, sentinel enqueue;
+        idempotency=idempotent; errors=none (never raises; if cancelled, it
+        aborts the sockets it holds and enqueues the sentinel before
+        `CancelledError` goes on).
+        """
+        self._flags.closing = True
+        primary, secondary = self._split_teardown_slots()
+        try:
+            await self._close_finish_slots(primary, secondary)
+            await self._drain_retire_tasks()
+        finally:
+            self._abort_finished_slots_sync((primary, secondary))
+            self._finalize_teardown_state()
+
+    async def _close_finish_slots(
+        self, primary: _SocketSlot | None, secondary: _SocketSlot | None
+    ) -> None:
+        """Aborts `secondary`, then drains and closes `primary`."""
+        if secondary is not None:
+            await self._teardown_slot(secondary, abort_socket=True)
+        if primary is not None:
+            await self._drain_and_close_primary(primary)
+
+    def _abort_finished_slots_sync(
+        self, slots: tuple[_SocketSlot | None, _SocketSlot | None]
+    ) -> None:
+        """Drops `slots` from `_finishing`, aborts them, cancels their tasks.
+
+        Never awaits, so it is safe in a cancelled task; aborting a socket
+        that already closed is a no-op.
+        """
+        held = [s for s in slots if s is not None]
+        self._finishing = [
+            s for s in self._finishing if all(s is not h for h in held)
+        ]
+        current = asyncio.current_task()
+        for task in [t for s in held for t in self._abort_one_slot_sync(s)]:
+            if task is not current:
+                task.cancel()
+
+    def _split_teardown_slots(
+        self,
+    ) -> tuple[_SocketSlot | None, _SocketSlot | None]:
+        """Moves `_active` and `_pending` to `_finishing` as the pair."""
+        primary = self._select_teardown_slot()
+        active, pending = self._active, self._pending
+        self._active = None
+        self._pending = None
+        self._finishing.extend(s for s in (active, pending) if s is not None)
+        if primary is pending:
+            return pending, active
+        return active, pending
+
+    async def _drain_and_close_primary(self, slot: _SocketSlot) -> None:
+        """Half-closes, drains up to 5 s unless ended, then closes `slot`."""
+        abort_primary = False
+        if not self._flags.end_session_received and _is_slot_open(slot):
+            if await self._send_half_close_on(slot.socket):
+                await self._wait_finish_drain(slot)
+            else:
+                abort_primary = True
+        await self._teardown_slot(slot, abort_socket=abort_primary)
+
+    async def _wait_finish_drain(self, slot: _SocketSlot) -> None:
+        """Waits up to 5 s for server close on `slot`; suppresses timeout."""
+        if slot.closed_event.is_set():
+            return
+        try:
+            await _await_with_clock_timeout(
+                slot.closed_event.wait(), FINISH_DRAIN_TIMEOUT_S, self._clock
+            )
+        except TimeoutError:
+            return
+
+    async def abort(self) -> None:
+        """Cancels reader tasks and drops transports immediately; never raises.
+
+        Contract: in=none; out=None; state=_flags, _active, _pending,
+        _retire_tasks; effects=sync transport abort, task cancel, sentinel
+        enqueue; idempotency=idempotent; errors=none.
+        """
+        self._flags.closing = True
+        tasks = self._abort_all_slots_sync()
+        self._finalize_teardown_state()
+        await _cancel_tasks(tasks)
+
+    def _abort_all_slots_sync(self) -> list[asyncio.Task[Any]]:
+        """Synchronously detaches, aborts all transports, collects tasks."""
+        retire_items = list(self._retire_tasks.items())
+        self._retire_tasks.clear()
+        slots = [
+            s
+            for s in (self._pending, self._active, *self._finishing)
+            if s is not None
+        ]
+        self._pending, self._active, self._finishing = None, None, []
+        tasks = [task for task, _ in retire_items]
+        for slot in slots + [s for _, s in retire_items]:
+            tasks.extend(self._abort_one_slot_sync(slot))
+        return tasks
+
+    @staticmethod
+    def _abort_one_slot_sync(slot: _SocketSlot) -> list[asyncio.Task[Any]]:
+        """Marks `slot` retired, aborts transport, returns its tasks."""
+        slot.mark_retired()
+        _abort_transport(slot.socket)
+        return [t for t in (slot.quiet_task, slot.reader_task) if t is not None]
+
+    async def _drain_retire_tasks(self) -> None:
+        """Awaits any in-flight old-socket retirement tasks without raising."""
+        tasks = [t for t in list(self._retire_tasks) if not t.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _finalize_teardown_state(self) -> None:
+        """Enqueues queue EOF sentinel if v2 session was started."""
+        if self._flags.v2_started:
+            self._put_queue_sentinel_nowait()
+
+    def _put_queue_sentinel_nowait(self) -> None:
+        """Places `None` onto `_receive_queue`, evicting oldest if full."""
+        if self._receive_queue.full():
+            try:
+                self._receive_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._receive_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
 
     async def _discard_websocket(self) -> None:
         """Closes a half-set-up socket so a retry starts clean."""
@@ -1650,7 +1812,15 @@ class CesWebSocketBackend:
         return None
 
     async def close(self) -> None:
-        """Closes the WebSocket; safe to call more than once."""
+        """Closes the WebSocket; safe to call more than once.
+
+        Contract: in=none; out=None; state=delegates to `finish()` when active
+        (else closes legacy socket); effects=socket teardown;
+        idempotency=idempotent; errors=none in active mode.
+        """
+        if self._flags.v2_started:
+            await self.finish()
+            return
         if self.is_connected():
             logger.info(
                 "Closing WebSocket connection to CES",

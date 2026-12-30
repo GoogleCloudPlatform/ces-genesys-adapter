@@ -27,6 +27,7 @@ import pytest
 import websockets
 from websockets import datastructures as ws_headers
 from websockets import http11 as ws_http11
+from websockets import protocol
 
 from src import call_session
 from src import genesys_ws
@@ -656,7 +657,6 @@ async def _run_short_stall_burst(count: int):
             )
         )
         await be.open(deadline=None)
-        ws = be._active.socket
         try:
             clk = fake_clock.FakeClock()
             await asyncio.wait_for(sent_all.wait(), 2.0)
@@ -677,8 +677,7 @@ async def _run_short_stall_burst(count: int):
             }
             return state, got
         finally:
-            await _stop_active_slot(be)
-            await ws.close()
+            await be.abort()
 
 
 @pytest.mark.asyncio
@@ -941,7 +940,7 @@ async def _run_send_audio_fault(fault: Exception) -> Exception | None:
     except base.BackendSendError as err:
         return err
     finally:
-        await _stop_active_slot(be)
+        await be.abort()
     return None
 
 
@@ -999,7 +998,7 @@ async def _run_send_dtmf(digit: str) -> dict:
         await be.send_dtmf(digit)
         return json.loads(tr.sent[-1])
     finally:
-        await _stop_active_slot(be)
+        await be.abort()
 
 
 @pytest.mark.asyncio
@@ -1013,6 +1012,282 @@ async def test_send_dtmf_sends_realtime_input_dtmf_frame_without_logging_digit(
     assert (
         sum(e.level in ("WARNING", "ERROR") for e in log_capture.events) == 0
     ), log_capture.dump_once()
+
+
+async def _pump(clk: fake_clock.FakeClock, steps: int = 10) -> None:
+    for _ in range(steps):
+        await clk.sleep(0)
+
+
+async def _run_stalled_finish() -> dict:
+    async def stall(msg: str | bytes) -> None:
+        if "clientHalfClose" in str(msg):
+            await asyncio.Event().wait()
+
+    tr = ces_server.FakeCesTransport(on_send=stall)
+    be, clk = await _open_fake_transport(tr)
+    task = asyncio.create_task(be.finish())
+    await clk.advance(ces_websocket.CLOSE_TIMEOUT_S)
+    await asyncio.wait_for(task, 2.0)
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "now": clk.now(),
+        "sentinel": sentinel,
+        "aborted": tr.transport.aborted,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_finish_with_stalled_half_close_aborts_at_close_timeout(
+    log_capture,
+):
+    """Stalled half-close finishes at CLOSE_TIMEOUT_S, aborts, sends None."""
+    got = await asyncio.wait_for(_run_stalled_finish(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "now": ces_websocket.CLOSE_TIMEOUT_S,
+            "sentinel": None,
+            "aborted": True,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
+
+
+async def _run_cancelled_abort() -> dict:
+    async def boom() -> str:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as err:
+            raise RuntimeError("reader-cancel-boom") from err
+        return ""
+
+    tr = ces_server.FakeCesTransport(on_recv=boom)
+    be, clk = await _open_fake_transport(tr)
+    entered = asyncio.Event()
+    completed = False
+
+    async def worker() -> None:
+        nonlocal completed
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            await be.abort()
+            await be.abort()
+            completed = True
+
+    task = asyncio.create_task(worker())
+    await asyncio.wait_for(entered.wait(), 2.0)
+    task.cancel()
+    outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "completed": completed,
+        "was_cancelled": isinstance(outcome, asyncio.CancelledError),
+        "sentinel": sentinel,
+        "aborted": tr.transport.aborted,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_abort_never_raises_and_is_idempotent_inside_a_cancelled_task(
+    log_capture,
+):
+    """abort() inside a cancelling task never raises, aborts, is idempotent."""
+    got = await asyncio.wait_for(_run_cancelled_abort(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "completed": True,
+            "was_cancelled": True,
+            "sentinel": None,
+            "aborted": True,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
+
+
+async def _start_finish_in_drain(on_recv=None):
+    half_closed = asyncio.Event()
+
+    async def note(msg: str | bytes) -> None:
+        if "clientHalfClose" in str(msg):
+            half_closed.set()
+
+    tr = ces_server.FakeCesTransport(on_send=note, on_recv=on_recv)
+    be, clk = await _open_fake_transport(tr)
+    slot = be._active
+    task = asyncio.create_task(be.finish())
+    await asyncio.wait_for(half_closed.wait(), 2.0)
+    await _pump(clk)
+    return be, tr, clk, slot, task
+
+
+async def _run_cancelled_finish_during_drain() -> dict:
+    be, tr, clk, slot, task = await _start_finish_in_drain()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await clk.sleep(0)
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "cancelled": task.cancelled(),
+        "aborted": tr.transport.aborted,
+        "reader_done": slot.reader_task.done(),
+        "sentinel": sentinel,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+async def _run_concurrent_abort_during_finish() -> dict:
+    be, tr, clk, slot, task = await _start_finish_in_drain()
+    await be.abort()
+    aborted_at_once = tr.transport.aborted
+    reader_done_at_once = slot.reader_task.done()
+    await clk.advance(ces_websocket.FINISH_DRAIN_TIMEOUT_S)
+    await asyncio.wait_for(task, 2.0)
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "aborted_at_once": aborted_at_once,
+        "reader_done_at_once": reader_done_at_once,
+        "finish_done": task.done(),
+        "finish_exc": task.exception(),
+        "sentinel": sentinel,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+async def _run_finish_5s_drain_then_close() -> dict:
+    gate = asyncio.Event()
+
+    async def close_later() -> str:
+        await gate.wait()
+        raise _ws_close_err(code=1000, reason="done")
+
+    be, tr, clk, _, task = await _start_finish_in_drain(on_recv=close_later)
+    await clk.advance(2.0)
+    await _pump(clk)
+    draining = not task.done()
+    gate.set()
+    await asyncio.wait_for(task, 2.0)
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "draining_at_2s": draining,
+        "now": clk.now(),
+        "state": tr.state,
+        "sentinel": sentinel,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+async def _run_finish_hits_5s_drain_cap() -> dict:
+    be, tr, clk, _, task = await _start_finish_in_drain()
+    await clk.advance(4.99)
+    await _pump(clk)
+    draining_before_cap = not task.done()
+    await clk.advance(0.01)
+    await asyncio.wait_for(task, 2.0)
+    sentinel = await asyncio.wait_for(be.receive(), 2.0)
+    return {
+        "draining_before_cap": draining_before_cap,
+        "now": clk.now(),
+        "state": tr.state,
+        "sentinel": sentinel,
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cancelled_finish_aborts_transport_and_enqueues_sentinel(
+    log_capture,
+):
+    """Cancelled finish() aborts transport, ends reader, and sends None."""
+    got = await asyncio.wait_for(_run_cancelled_finish_during_drain(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "cancelled": True,
+            "aborted": True,
+            "reader_done": True,
+            "sentinel": None,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_abort_during_finish_drain_aborts_immediately(
+    log_capture,
+):
+    """Concurrent abort() during drain aborts socket and reader at once."""
+    got = await asyncio.wait_for(_run_concurrent_abort_during_finish(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "aborted_at_once": True,
+            "reader_done_at_once": True,
+            "finish_done": True,
+            "finish_exc": None,
+            "sentinel": None,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
+
+
+@pytest.mark.asyncio
+async def test_finish_drains_up_to_5s_until_server_closes_after_half_close(
+    log_capture,
+):
+    """finish() drains after half-close until server 1000 close <= 5 s."""
+    got = await asyncio.wait_for(_run_finish_5s_drain_then_close(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "draining_at_2s": True,
+            "now": 2.0,
+            "state": protocol.State.CLOSED,
+            "sentinel": None,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
+
+
+@pytest.mark.asyncio
+async def test_finish_drain_ends_at_the_5s_cap_when_server_never_closes(
+    log_capture,
+):
+    """With no server close after half-close, finish() ends at 5.0 s cap."""
+    got = await asyncio.wait_for(_run_finish_hits_5s_drain_cap(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "draining_before_cap": True,
+            "now": 5.0,
+            "state": protocol.State.CLOSED,
+            "sentinel": None,
+            "connected": False,
+            "timers": 0,
+        },
+        logs=log_capture,
+    )
 
 
 if __name__ == "__main__":
