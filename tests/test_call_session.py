@@ -29,6 +29,7 @@ from src import call_session
 from src import detached_tasks
 from src import genesys_ws
 from src import health
+from src import pacer
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
@@ -1345,3 +1346,239 @@ async def test_cancelled_setup_mid_retry_propagates_without_opened_or_call_end(
         timers=0,
     )
     harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+async def _open_harness_call(h: harness.AdapterTestHarness):
+    gws = await h.start_v2()
+    await h.exchange(harness.open_frame(), until="opened")
+    return gws, h.ces_server.connections[0]
+
+
+async def _wait_call_end(h: harness.AdapterTestHarness) -> None:
+    await h.wait_until(
+        lambda: any(e.log_type == "call_end" for e in h.logs.events)
+    )
+
+
+def _fatal_outcome(h: harness.AdapterTestHarness, gws) -> dict[str, object]:
+    return {
+        **h.call_outcome(),
+        "state": gws.call.state,
+        "unregisters": h.open_calls.unregisters,
+        "aborts": h.ces_aborts,
+        "canary_in_wire": "RAW_PACER_CANARY" in str(h.genesys.sent),
+    }
+
+
+async def _run_active_receive_none(cap, monkeypatch):
+    del cap, monkeypatch
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, _ = await _open_harness_call(h)
+        await gws.call._backend.abort()
+        await _wait_call_end(h)
+        return _fatal_outcome(h, gws), h.logs
+
+
+async def _run_rolling_receive_none(cap, monkeypatch):
+    del cap, monkeypatch
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, _ = await _open_harness_call(h)
+        gws.call.transition_state(_S.ROLLING)
+        await gws.call._backend.abort()
+        await _wait_call_end(h)
+        return _fatal_outcome(h, gws), h.logs
+
+
+class _FaultyStateSocket(genesys_peer.FakeGenesysSocket):
+    """Leaf Genesys socket that raises once on state read when armed."""
+
+    fault_once = False
+
+    @property
+    def state(self):
+        if self.fault_once:
+            self.fault_once = False
+            raise RuntimeError("RAW_PACER_CANARY")
+        return self._state
+
+    @state.setter
+    def state(self, value) -> None:
+        self._state = value
+
+
+async def _run_pacer_socket_send_fault(cap, monkeypatch):
+    del cap
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        sock = _FaultyStateSocket()
+        h.genesys = sock
+        gws, ces = await _open_harness_call(h)
+        sock.fault_once = True
+        await ces.send_audio(4000)
+        await _wait_call_end(h)
+        return _fatal_outcome(h, gws), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _run_active_receive_none,
+        _run_rolling_receive_none,
+        _run_pacer_socket_send_fault,
+    ],
+)
+async def test_v2_receive_none_and_pacer_error_route_to_fatal_backend_error(
+    log_capture, monkeypatch, runner
+):
+    """v2 receive()->None (ACTIVE/ROLLING) and pacer fault end fatally."""
+    actual, logs = await runner(log_capture, monkeypatch)
+    logs.verify_events(["call_end"])
+    want = dict(
+        state=_S.CLOSED,
+        unregisters=1,
+        aborts=1,
+        disc_reason="error",
+        disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        end_cause="backend_error",
+        end_code=None,
+        end_n=1,
+        canary_in_wire=False,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=logs)
+
+
+async def _run_active_v2_dispatch(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await ces.send_audio(4000)
+        await h.wait_until(lambda: h.genesys.audio_bytes() >= 4000)
+        audio_bytes = h.genesys.audio_bytes()
+        await ces.send({"interruptionSignal": {}})
+        await h.wait_until(lambda: bool(h.genesys.messages("event")))
+        await ces.send_audio(4000)
+        await h.wait_until(lambda: gws.call.pacer._turn_active)
+        await ces.send({"sessionOutput": {"turnCompleted": True}})
+        await h.wait_until(lambda: not gws.call.pacer._turn_active)
+        entities = [
+            e.get("type")
+            for m in h.genesys.messages("event")
+            for e in m["parameters"]["entities"]
+        ]
+        underruns = sum(e.log_type == "pacer_underrun" for e in h.logs.events)
+        return {
+            "audio_received": audio_bytes >= 4000,
+            "barge_in_events": entities,
+            "turn_active": gws.call.pacer._turn_active,
+            "underruns": underruns,
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_active_v2_dispatch_forwards_audio_barge_in_and_turn_complete(
+    monkeypatch,
+):
+    """ACTIVE v2 dispatch routes AudioOut, BargeIn, and TurnComplete."""
+    out, logs = await _run_active_v2_dispatch(monkeypatch)
+    logs.verify_events(["ces_recv_interruption_clear", "genesys_send_barge_in"])
+    want = dict(
+        audio_received=True,
+        barge_in_events=["barge_in"],
+        turn_active=False,
+        underruns=0,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.parametrize(
+    "path,target",
+    [
+        ((_S.ACTIVE, _S.ENDING), _S.ENDING),
+        ((_S.ACTIVE, _S.HANGING_UP), _S.HANGING_UP),
+        ((_S.ACTIVE, _S.ENDING, _S.CLOSED), _S.CLOSED),
+    ],
+)
+def test_pause_in_ending_hanging_up_or_closed_spawns_no_silence_task(
+    path, target
+):
+    """pause() in ENDING, HANGING_UP, or CLOSED spawns zero silence task."""
+    session, _, sock, _ = _build_session(setup_path=path)
+    session.pause()
+    actual = dict(
+        state=session.state,
+        silence_task=session._silence_task,
+        audio_bytes=sock.audio_bytes(),
+    )
+    harness.verify_contract_terms(
+        actual, expected=dict(state=target, silence_task=None, audio_bytes=0)
+    )
+
+
+async def _run_end_drain_discards_300_events(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    sent_300 = asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        orig_send = h.genesys.send
+
+        async def gated_audio(data: str | bytes) -> None:
+            if isinstance(data, bytes):
+                await sent_300.wait()
+            await orig_send(data)
+
+        h.genesys.send = gated_audio
+        gws.call.pacer.enqueue(b"\x7f" * 4000)
+        await gws.call._cancel_tasks_for_ending()
+        drain = asyncio.create_task(gws.call._drain_for_ending())
+        await h.clock.sleep(0)
+        try:
+            for idx in range(300):
+                await asyncio.wait_for(
+                    ces.send({"sessionOutput": {"text": f"m{idx}"}}),
+                    timeout=1.0,
+                )
+            await h.wait_until(
+                lambda: sum(
+                    e.log_type == "ces_recv_text" for e in h.logs.events
+                )
+                == 300
+                and gws.call._backend._receive_queue.qsize() == 0
+            )
+            sent_300.set()
+            await h.wait_until(drain.done, step_s=0.5)
+        finally:
+            sent_300.set()
+            if not drain.done():
+                drain.cancel()
+                await gws.call._backend.abort()
+                ces.connection.transport.abort()
+        queue_after_drain = gws.call._backend._receive_queue.qsize()
+        await asyncio.wait_for(ces.connection.close(1000, ""), timeout=1.0)
+        await gws.call._backend.finish()
+        evs = h.logs.events
+        return {
+            "drain_done": drain.result(),
+            "queue_size": queue_after_drain,
+            "recv_count": sum(e.log_type == "ces_recv_text" for e in evs),
+            "halfclose_errors": sum(
+                e.log_type == "ces_halfclose_error" for e in evs
+            ),
+            "errors": sum(e.level in telemetry.ERR_LEVELS for e in evs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_end_drain_discards_backend_events_no_stall_or_halfclose_err(
+    monkeypatch,
+):
+    """End drain reads and drops 300 backend events with zero errors."""
+    out, logs = await _run_end_drain_discards_300_events(monkeypatch)
+    want = dict(
+        drain_done=True,
+        queue_size=0,
+        recv_count=300,
+        halfclose_errors=0,
+        errors=0,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

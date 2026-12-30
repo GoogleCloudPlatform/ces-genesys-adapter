@@ -28,6 +28,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import logging
 import time
+from typing import Any
 
 import websockets
 
@@ -245,25 +246,65 @@ class OutboundPacer:
                 extra=self._log_extra("ces_finalize_error", None),
             )
 
-    async def drain_and_wait(self, cap_s: float) -> None:
-        """Sends everything queued, then waits for it to finish playing.
+    async def _cancel_waiters(
+        self, tasks: tuple[asyncio.Task[Any], ...]
+    ) -> None:
+        """Cancels pending helper tasks and awaits them without masking."""
+        live = [task for task in tasks if not task.done()]
+        for task in live:
+            task.cancel()
+        if live:
+            await asyncio.wait(live)
 
-        Waits for whichever comes first: Genesys `playback_completed`, the
-        estimated end of playout, or `cap_s`.
-
-        Args:
-          cap_s: Maximum wait after the last send.
-        """
-        await self.wait_drained()
-        remaining_s = self._playout_end - asyncio.get_running_loop().time()
-        if remaining_s <= 0 or self._playback_completed.is_set():
-            return
+    async def _race_until(
+        self,
+        waiters: tuple[asyncio.Task[Any], ...],
+        timeout_s: float,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> bool:
+        """Waits for any waiter or `timeout_s`; returns True if timed out."""
+        timer = asyncio.create_task(sleep(timeout_s))
+        all_tasks = (*waiters, timer)
         try:
-            await asyncio.wait_for(
-                self._playback_completed.wait(), min(remaining_s, cap_s)
+            done, _ = await asyncio.wait(
+                all_tasks, return_when=asyncio.FIRST_COMPLETED
             )
-        except asyncio.TimeoutError:
-            pass
+            return timer in done and not any(t in done for t in waiters)
+        finally:
+            await self._cancel_waiters(all_tasks)
+
+    async def _wait_drained_bounded(
+        self,
+        total_timeout_s: float | None,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> bool:
+        """Drains send loop within `total_timeout_s`; False if timed out."""
+        if total_timeout_s is None:
+            await self.wait_drained()
+            return True
+        waiter = asyncio.create_task(self.wait_drained())
+        timed_out = await self._race_until(
+            (waiter,), max(0.0, total_timeout_s), sleep
+        )
+        if timed_out:
+            await self.stop()
+        return not timed_out
+
+    def _playout_wait_s(self, cap_s: float) -> float:
+        """Returns remaining playout wait bounded by `cap_s`."""
+        if self._stopped or self._playback_completed.is_set():
+            return 0.0
+        return min(self._playout_end - self._clock(), cap_s)
+
+    async def _wait_playout_bounded(
+        self,
+        wait_s: float,
+        sleep: Callable[[float], Awaitable[None]],
+    ) -> None:
+        """Waits for playback_completed, stop, or `wait_s` on `sleep`."""
+        done_ev = asyncio.create_task(self._playback_completed.wait())
+        stop_ev = asyncio.create_task(self._stop_event.wait())
+        await self._race_until((done_ev, stop_ev), wait_s, sleep)
         logger.info(
             "Agent audio drained before disconnect",
             extra=self._log_extra(
@@ -271,6 +312,23 @@ class OutboundPacer:
                 {"playback_completed": self._playback_completed.is_set()},
             ),
         )
+
+    async def drain_and_wait(
+        self,
+        cap_s: float,
+        *,
+        total_timeout_s: float | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        """Sends queued audio, then waits for playout within caps on clock."""
+        if self._stopped:
+            return
+        if not await self._wait_drained_bounded(total_timeout_s, sleep):
+            return
+        wait_s = self._playout_wait_s(cap_s)
+        if wait_s <= 0:
+            return
+        await self._wait_playout_bounded(wait_s, sleep)
 
     async def stop(self) -> None:
         """Stops the send loop and discards all queued audio; idempotent."""
@@ -457,12 +515,30 @@ class OutboundPacer:
             else:
                 last_send_time += chunk_size / SAMPLE_RATE_HZ
 
+    def _finish_sent_chunk(self, epoch: int, chunk_size: int) -> None:
+        """Removes sent bytes and advances playout end on the injected clock."""
+        if epoch != self._epoch:
+            return
+        del self._buffer[:chunk_size]
+        now = self._clock()
+        self._playout_end = max(self._playout_end, now) + (
+            chunk_size / SAMPLE_RATE_HZ
+        )
+        self._update_turn_playout_end(chunk_size)
+        self._playback_completed.clear()
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Pacer sent to Genesys",
+                extra=self._log_extra(
+                    "ces_pacer_send", {"audio_size": chunk_size}
+                ),
+            )
+
     async def _send_chunk(self, chunk_size: int) -> bool:
         epoch = self._epoch
-        chunk = bytes(self._buffer[:chunk_size])
         self._record_underrun_if_needed(self._clock())
         try:
-            await self._send(chunk)
+            await self._send(bytes(self._buffer[:chunk_size]))
         except websockets.exceptions.ConnectionClosed:
             logger.warning(
                 "Genesys WS closed during send",
@@ -476,20 +552,5 @@ class OutboundPacer:
                 extra=self._log_extra("ces_pacer_send_error", None),
             )
             return False
-        if epoch != self._epoch:
-            return True  # A barge-in cleared the buffer during the send.
-        del self._buffer[:chunk_size]
-        now = asyncio.get_running_loop().time()
-        self._playout_end = max(self._playout_end, now) + (
-            len(chunk) / SAMPLE_RATE_HZ
-        )
-        self._update_turn_playout_end(len(chunk))
-        self._playback_completed.clear()
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "Pacer sent to Genesys",
-                extra=self._log_extra(
-                    "ces_pacer_send", {"audio_size": len(chunk)}
-                ),
-            )
+        self._finish_sent_chunk(epoch, chunk_size)
         return True

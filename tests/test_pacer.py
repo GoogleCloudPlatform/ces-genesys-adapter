@@ -17,6 +17,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+import contextlib
 import unittest
 from unittest import mock
 
@@ -24,6 +25,7 @@ import pytest
 
 from src import pacer
 from tests.fakes import clock as fake_clock
+from tests.fakes import harness
 from tests.fakes import telemetry
 
 
@@ -337,6 +339,81 @@ async def test_pacer_logs_underrun_mid_turn_and_suppresses_after_turn_complete(
     assert (
         sum(e.level == "WARNING" for e in pacer_logs.events) == 1
     ), pacer_logs.dump_once()
+
+
+@contextlib.asynccontextmanager
+async def _blocked_drain(clk: fake_clock.FakeClock):
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def blocked_send(chunk: bytes) -> None:
+        del chunk
+        entered.set()
+        await gate.wait()
+
+    async def fail_error(msg: str) -> None:
+        raise AssertionError(msg)
+
+    out = pacer.OutboundPacer(
+        send=blocked_send,
+        sink_open=lambda: True,
+        log_extra=_log_extra,
+        on_error=fail_error,
+        clock=clk.now,
+    )
+    out.enqueue(b"\x7f" * 8000)
+    out.start()
+    try:
+        await asyncio.wait_for(entered.wait(), 2.0)
+        drain = asyncio.create_task(
+            out.drain_and_wait(1.5, total_timeout_s=25.0, sleep=clk.sleep)
+        )
+        for _ in range(100):
+            if not clk.pending_timers:
+                await clk.sleep(0)
+        assert clk.pending_timers, "drain_and_wait did not arm 25 s timer"
+        yield out, drain
+    finally:
+        gate.set()
+        await out.stop()
+        clk.cancel_pending()
+
+
+async def _run_drain_25s_cap() -> dict[str, object]:
+    clk = fake_clock.FakeClock(10.0)
+    async with _blocked_drain(clk) as (out, drain):
+        await clk.advance(24.9)
+        still_draining = not drain.done()
+        await clk.advance(0.1)
+        await asyncio.wait_for(drain, 2.0)
+        return dict(
+            still_draining=still_draining,
+            stopped=out._stopped,
+            timers=clk.pending_timers,
+        )
+
+
+async def _run_drain_stop_exit() -> dict[str, object]:
+    clk = fake_clock.FakeClock(10.0)
+    async with _blocked_drain(clk) as (out, drain):
+        await out.stop()
+        await asyncio.wait_for(drain, 2.0)
+        return dict(stopped=out._stopped, timers=clk.pending_timers)
+
+
+@pytest.mark.asyncio
+async def test_pacer_drain_and_wait_enforces_25s_cap():
+    """drain_and_wait stays open at 24.9 s and stops at the 25.0 s cap."""
+    actual = await _run_drain_25s_cap()
+    want = dict(still_draining=True, stopped=True, timers=0)
+    harness.verify_contract_terms(actual, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_pacer_drain_and_wait_exits_early_on_stop():
+    """drain_and_wait exits immediately on stop() with zero pending timers."""
+    actual = await _run_drain_stop_exit()
+    harness.verify_contract_terms(actual, expected=dict(stopped=True, timers=0))
 
 
 if __name__ == "__main__":
