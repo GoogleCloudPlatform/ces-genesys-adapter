@@ -21,7 +21,7 @@ rollover and teardown.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 import dataclasses
 import enum
 import json
@@ -89,6 +89,15 @@ def _optional_elapsed_ms(start: float | None, end: float | None) -> int | None:
     if start is None or end is None:
         return None
     return _elapsed_ms(start, end)
+
+
+def _setup_deadline_error() -> base.BackendOpenError:
+    """Builds the timeout error when the 3 s setup budget expires."""
+    return base.BackendOpenError(
+        base.INFO_SETUP_FAILED,
+        code="DEADLINE_EXCEEDED",
+        is_availability_error=True,
+    )
 
 
 def _unexpected_stream_end_error(code: str | None) -> base.BackendError:
@@ -572,6 +581,18 @@ class CallSession:
             ),
         )
 
+    def _log_open_retry(self, attempt: int, err: base.BackendOpenError) -> None:
+        """Emits the `backend_open_retry` WARNING log record (never raises)."""
+        raw = str(err) or None
+        err_val = redaction.redact_value(raw) if raw is not None else None
+        logger.warning(
+            "Transient error opening backend; retrying",
+            extra=self.log_extra(
+                "backend_open_retry",
+                {"attempt": attempt, "code": err.code, "error": err_val},
+            ),
+        )
+
     def _record_readiness_sample(
         self, latency_ms: float | None, *, is_availability_error: bool
     ) -> None:
@@ -629,19 +650,20 @@ class CallSession:
 
     async def start(
         self,
-        input_variables: Mapping[str, Any] | None,
-        conversation_id: str | None,
+        input_variables: base.SessionStart | Mapping[str, Any] | None,
+        conversation_id: str | None = None,
     ) -> bool:
-        """Resolves the call parameters and opens the backend.
+        """Validates inputs, opens backend within 3 s, starts listener/pacer.
 
-        Args:
-          input_variables: Genesys `inputVariables` from the `open` message.
-          conversation_id: Genesys `conversationId`.
-
-        Returns:
-          True if the backend is open and the call is running. On False a
-          disconnect has already been sent where appropriate.
+        Contract: inputs `SessionStart` (or legacy dict + conversation_id);
+        outputs `bool`; allowed paths `OPENING -> ACTIVE` or
+        `OPENING -> CLOSED`; effects `backend.prepare`, clock-bounded 3 s
+        `backend.open` (cancelled if deadline expires), `opened`, or failure
+        `disconnect`/`abort`/`call_end`; non-idempotent (duplicate returns
+        False); errors `invalid_input`, `setup_error`, or `CancelledError`.
         """
+        if isinstance(input_variables, base.SessionStart):
+            return await self._start_prepared(input_variables)
         self.genesys_conv_id = conversation_id
         if not await self._resolve_parameters(input_variables or {}):
             return False
@@ -685,6 +707,149 @@ class CallSession:
             )
             return False
         return True
+
+    async def _start_prepared(self, start: base.SessionStart) -> bool:
+        """Orchestrates prepare, 3 s open, opened, ACTIVE, and listener."""
+        if (
+            self._state is not CallState.OPENING
+            or self._teardown.setup_task is not None
+        ):
+            return False
+        self._v2_mode = True
+        self._teardown.setup_task = asyncio.current_task()
+        self._timing.open_started_at = self._clock.now()
+        self.genesys_conv_id = start.genesys_conv_id
+        self.session_id = start.session_id
+        try:
+            return await self._run_prepared_setup(start)
+        finally:
+            self._teardown.setup_task = None
+
+    async def _run_prepared_setup(self, start: base.SessionStart) -> bool:
+        """Runs prepare, budgeted open retries, and session activation."""
+        if not await self._prepare_backend(start):
+            return False
+        started = self._timing.open_started_at or self._clock.now()
+        deadline = started + OPEN_RETRY_BUDGET_S
+        if not await self._open_backend_with_budget(deadline):
+            return False
+        return await self._activate_session()
+
+    async def _prepare_backend(self, start: base.SessionStart) -> bool:
+        """Validates mode inputs before RPC; fails closed on invalid input."""
+        try:
+            self._backend.prepare(start)
+        except base.BackendInputError as err:
+            await self._fail_invalid_input(err)
+            return False
+        return True
+
+    async def _activate_session(self) -> bool:
+        """Sends `opened`, enters ACTIVE, and starts listener and pacer."""
+        if self._state is not CallState.OPENING:
+            return False
+        await self._send_opened()
+        if not self.transition_state(CallState.ACTIVE):
+            return False
+        self._timing.opened_at = self._clock.now()
+        self._start_listener()
+        return True
+
+    async def _fail_invalid_input(self, err: base.BackendInputError) -> None:
+        """Disconnects invalid caller input with zero RPCs or readiness hit."""
+        if not self._claim_opening_failure():
+            return
+        # The call closes even if this task is cancelled during the send.
+        try:
+            await self._disconnect_failure_if_open(None, err.caller_info)
+        finally:
+            self._close_call(CallEndRecord(cause="invalid_input"))
+
+    async def _open_backend_with_budget(self, deadline: float) -> bool:
+        """Opens backend with bounded full-jitter retries within `deadline`."""
+        for attempt in range(1, len(OPEN_RETRY_BACKOFFS_S) + 2):
+            err = await self._try_open_attempt(deadline)
+            if err is None:
+                self._record_open_sample(is_availability_error=False)
+                return True
+            if not await self._retry_or_fail_open(attempt, err, deadline):
+                return False
+        return False
+
+    async def _retry_or_fail_open(
+        self, attempt: int, err: base.BackendOpenError, deadline: float
+    ) -> bool:
+        """Sleeps retry backoff or finalizes setup failure and returns False."""
+        if self._state is not CallState.OPENING:
+            return False
+        delay_s = self._next_open_retry_delay(attempt, err, deadline)
+        if delay_s is None:
+            await self._fail_setup_open(err)
+            return False
+        self._log_open_retry(attempt, err)
+        await self._clock.sleep(delay_s)
+        return self._state is CallState.OPENING
+
+    async def _try_open_attempt(
+        self, deadline: float
+    ) -> base.BackendOpenError | None:
+        """Runs one backend open attempt bounded by `deadline` on `clock`."""
+        remaining_s = deadline - self._clock.now()
+        if remaining_s <= 0.0:
+            return _setup_deadline_error()
+        try:
+            if not await _await_within_clock(
+                self._backend.open(deadline=deadline), remaining_s, self._clock
+            ):
+                return _setup_deadline_error()
+        except base.BackendOpenError as err:
+            return err
+        return None
+
+    def _next_open_retry_delay(
+        self, attempt: int, err: base.BackendOpenError, deadline: float
+    ) -> float | None:
+        """Computes full-jitter backoff within `deadline`, or None if spent."""
+        if not err.retryable or attempt > len(OPEN_RETRY_BACKOFFS_S):
+            return None
+        delay_s = self._jitter(OPEN_RETRY_BACKOFFS_S[attempt - 1])
+        if self._clock.now() + delay_s >= deadline:
+            return None
+        return delay_s
+
+    def _record_open_sample(self, is_availability_error: bool) -> None:
+        """Records one readiness sample timed from the open attempt start."""
+        started = self._timing.open_started_at
+        ref = started if started is not None else self._timing.accepted_at
+        latency_ms = max(0.0, (self._clock.now() - ref) * 1000.0)
+        self._record_readiness_sample(
+            latency_ms, is_availability_error=is_availability_error
+        )
+
+    async def _fail_setup_open(self, err: base.BackendOpenError) -> None:
+        """Claims setup failure from OPENING, samples readiness, and aborts."""
+        if not self._claim_opening_failure():
+            return
+        self._record_open_sample(err.is_availability_error)
+        record = CallEndRecord(
+            cause="setup_error", code=err.code, sys_error=err.sys_error
+        )
+        # The call closes and aborts even if this task is cancelled meanwhile.
+        try:
+            await self._disconnect_failure_if_open(
+                err.sys_error, err.caller_info
+            )
+        finally:
+            await self._finalize_aborted_call(record)
+
+    async def _send_opened(self) -> None:
+        """Sends AudioHook `opened` frame before backend confirmation."""
+        await self._genesys.send_opened()
+
+    def _start_listener(self) -> None:
+        """Starts the v2 backend receive listener and outbound pacer tasks."""
+        self._listen_task = asyncio.create_task(self._listen_v2())
+        self._pacer.start()
 
     async def _resolve_parameters(
         self, input_variables: Mapping[str, Any]
@@ -871,6 +1036,52 @@ class CallSession:
         )
         await self._pacer.wait_drained()
         await self.close()
+
+    async def _listen_v2(self) -> None:
+        """Reads v2 backend events until end, error, or close, then finishes."""
+        while self._state is not CallState.CLOSED:
+            event = await self._backend.receive()
+            if not await self._dispatch_v2(event):
+                break
+        await self._after_listen_v2()
+
+    async def _after_listen_v2(self) -> None:
+        """Finalizes the call after `_listen_v2` exits."""
+        if self._state in _TERMINAL_OR_ENDING_STATES:
+            return
+        await self._fail_mid_call(_unexpected_stream_end_error(None))
+
+    async def _dispatch_v2(self, event: base.BackendEvent | None) -> bool:
+        """Dispatches one v2 backend event; returns False to stop listening."""
+        if self._state is CallState.CLOSED or event is None:
+            return False
+        handler = self._V2_EVENT_HANDLERS.get(type(event))
+        if handler is None:
+            return True
+        return await handler(self, event)
+
+    async def _handle_stream_ended_v2(self, event: base.StreamEnded) -> bool:
+        """Routes unexpected v2 stream closure to fatal teardown."""
+        if not self._is_end_pending():
+            await self._fail_mid_call(
+                _unexpected_stream_end_error(str(event.code))
+            )
+        self.backend_data_received.set()
+        return False
+
+    async def _handle_backend_error(self, event: base.BackendError) -> bool:
+        """Routes fatal mid-call backend errors to teardown."""
+        await self._fail_mid_call(event)
+        self.backend_data_received.set()
+        return False
+
+    _V2_EVENT_HANDLERS: Mapping[
+        type[Any],
+        Callable[["CallSession", Any], Coroutine[Any, Any, bool]],
+    ] = {
+        base.StreamEnded: _handle_stream_ended_v2,
+        base.BackendError: _handle_backend_error,
+    }
 
     async def _finish_agent_end(self) -> None:
         """Agent-ends teardown: play out, disconnect, then close (TC-7.1).
@@ -1162,6 +1373,51 @@ def _consume_discarded_task(task: asyncio.Task[Any]) -> None:
     exc = task.exception()
     if isinstance(exc, NotImplementedError):
         raise exc
+
+
+def _reraise_timer_error(timer: asyncio.Task[Any]) -> None:
+    """Re-raises an unexpected non-cancellation error from a clock timer."""
+    if timer.done() and not timer.cancelled():
+        timer.result()
+
+
+async def _cleanup_clock_tasks(
+    tasks: tuple[asyncio.Task[Any], ...], *, discard_first: bool
+) -> None:
+    """Cancels clock-race tasks and drains a discarded work task."""
+    if tasks[0].done() and not tasks[0].cancelled():
+        tasks[0].exception()
+    await _cancel_tasks(tasks)
+    if discard_first:
+        _consume_discarded_task(tasks[0])
+
+
+def _resolve_clock_race(
+    work: asyncio.Task[None], timer: asyncio.Task[None], *, work_won: bool
+) -> bool:
+    """Returns True (raising work's error) if work won, else checks timer."""
+    if work_won:
+        work.result()
+        return True
+    _reraise_timer_error(timer)
+    return False
+
+
+async def _await_within_clock(
+    coro: Coroutine[Any, Any, None], timeout_s: float, clock: base.Clock
+) -> bool:
+    """Runs `coro` up to `timeout_s` on `clock`; returns False on timeout."""
+    work = asyncio.create_task(coro)
+    timer = asyncio.create_task(clock.sleep(timeout_s))
+    work_won = False
+    try:
+        done, _ = await asyncio.wait(
+            (work, timer), return_when=asyncio.FIRST_COMPLETED
+        )
+        work_won = work in done
+    finally:
+        await _cleanup_clock_tasks((work, timer), discard_first=not work_won)
+    return _resolve_clock_race(work, timer, work_won=work_won)
 
 
 async def _cancel_tasks(tasks: tuple[asyncio.Task[Any] | None, ...]) -> None:

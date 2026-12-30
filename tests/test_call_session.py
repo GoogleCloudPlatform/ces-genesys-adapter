@@ -21,6 +21,9 @@ import contextlib
 import types
 
 import pytest
+import websockets
+from websockets import datastructures as ws_ds
+from websockets import http11 as ws_http11
 
 from src import call_session
 from src import detached_tasks
@@ -36,6 +39,18 @@ from tests.fakes import telemetry
 
 _S = call_session.CallState
 _CANARY = "canary-dependency-secret"
+_DEPLOY = "projects/p1/locations/us/apps/app1/deployments/dep1"
+_PCMU_MEDIA = {
+    "type": "audio",
+    "format": "PCMU",
+    "channels": ["external"],
+    "rate": 8000,
+}
+_START = base.SessionStart(
+    session_id="sess-1",
+    genesys_conv_id="conv-1",
+    input_variables={"_deployment_id": _DEPLOY},
+)
 
 
 @pytest.fixture(name="log_capture")
@@ -56,26 +71,32 @@ def _build_session(
     initial_s: float = 0.0,
     on_unregister=None,
     genesys_closed: bool = False,
+    connect=None,
+    base_url: str | None = None,
+    jitter=None,
 ):
     clk = fake_clock.FakeClock(initial_s=initial_s)
     bdeps = ces_websocket.CesBackendDeps(
-        connect=ces_server.RefusingCesConnect(),
+        connect=connect or ces_server.RefusingCesConnect(),
         auth_client=ces_server.FakeCesAuthClient(),
         clock=clk,
     )
     tracker = detached_tasks.DetachedTaskTracker(clock=clk)
+    bkwargs = {"base_url": base_url} if base_url else {}
     deps = call_session.CallDeps(
         backend_factory=lambda le: ces_websocket.CesWebSocketBackend(
-            le, deps=bdeps
+            le, deps=bdeps, **bkwargs
         ),
         detached_tasks=tracker,
         unregister_open_call=on_unregister,
         clock=clk,
+        jitter=jitter or call_session._full_jitter,
     )
     sock = genesys_peer.FakeGenesysSocket()
     gdeps = genesys_ws.GenesysDeps(detached_tasks=tracker, clock=clk)
     link = genesys_ws.GenesysWS(sock, "sess-1", deps=gdeps)
     link.client_session_id = "genesys-1"
+    link._selected_media = dict(_PCMU_MEDIA)
     session = call_session.CallSession(link, "sess-1", deps=deps)
     link.call = session
     for step in setup_path:
@@ -536,3 +557,178 @@ def test_close_call_second_call_emits_no_duplicate_call_end(log_capture):
         expected=dict(call_ends=1, state=_S.CLOSED),
         logs=log_capture,
     )
+
+
+async def _noop_ces_script(idx: int, ces: ces_server.FakeCesConnection) -> None:
+    del idx, ces
+
+
+async def _run_shared_clock_open(
+    cap: telemetry.LogCapture, *, fail_first: bool
+) -> dict[str, object]:
+    calls = 0
+    retrying = asyncio.Event()
+    async with ces_server.FakeCesServer(_noop_ces_script) as srv:
+
+        async def dial(uri: str, **kw):
+            nonlocal calls
+            calls += 1
+            if fail_first and calls == 1:
+                raise websockets.exceptions.InvalidStatus(
+                    ws_http11.Response(503, _CANARY, ws_ds.Headers())
+                )
+            return await websockets.connect(uri, **kw)
+
+        def jitter_fn(cap_s: float) -> float:
+            retrying.set()
+            return cap_s
+
+        session, _, sock, clk = _build_session(
+            initial_s=100.0,
+            connect=dial,
+            base_url=srv.base_url,
+            jitter=jitter_fn,
+        )
+        task = asyncio.create_task(session.start(_START))
+        if fail_first:
+            await asyncio.wait_for(retrying.wait(), timeout=1.0)
+            await clk.advance(0.25)
+        ok = await asyncio.wait_for(task, timeout=2.0)
+        opened = sock.messages("opened")
+        params = opened[0]["parameters"] if opened else {}
+        retries = [
+            e.record for e in cap.events if e.log_type == "backend_open_retry"
+        ]
+        evs = health.health_checker.ces_metrics.events
+        result = dict(
+            ok=ok,
+            calls=calls,
+            state=session.state,
+            opened=len(opened),
+            start_paused=params.get("startPaused"),
+            media=params.get("media"),
+            violations=len(sock.violations),
+            retry_count=len(retries),
+            retry_code=retries[0].get("code") if retries else None,
+            retry_error=retries[0].get("error") if retries else None,
+            readiness_events=len(evs),
+            readiness_errors=sum(1 for _, err, _ in evs if err),
+        )
+        if srv.connections:
+            await srv.connections[-1].connection.close()
+        await asyncio.wait_for(session.close(), timeout=2.0)
+        clk.cancel_pending()
+        return result
+
+
+async def _run_cancel_during_setup_failure(
+    cap: telemetry.LogCapture, *, variant: str
+) -> dict[str, object]:
+    unreg = []
+    in_disconnect = asyncio.Event()
+    release_disconnect = asyncio.Event()
+
+    async def fail_403(uri: str, **kw):
+        del uri, kw
+        raise websockets.exceptions.InvalidStatus(
+            ws_http11.Response(403, "Forbidden", ws_ds.Headers())
+        )
+
+    session, _, sock, clk = _build_session(
+        initial_s=10.0, on_unregister=lambda: unreg.append(1), connect=fail_403
+    )
+    orig_send = sock.send
+
+    async def slow_disconnect(data: str | bytes) -> None:
+        if isinstance(data, str) and '"disconnect"' in data:
+            in_disconnect.set()
+            await release_disconnect.wait()
+        await orig_send(data)
+
+    sock.send = slow_disconnect
+    start = (
+        _START
+        if variant == "setup_error"
+        else base.SessionStart(session_id="sess-1", input_variables={})
+    )
+    task = asyncio.create_task(session.start(start))
+    await asyncio.wait_for(in_disconnect.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+    ends = [e.record for e in cap.events if e.log_type == "call_end"]
+    evs = health.health_checker.ces_metrics.events
+    return dict(
+        state=session.state,
+        call_ends=len(ends),
+        cause=ends[0].get("cause") if ends else None,
+        unreg=len(unreg),
+        aborted=session._backend._flags.closing,
+        readiness_events=len(evs),
+        readiness_errors=sum(1 for _, err, _ in evs if err),
+        timers=clk.pending_timers,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fail_first,calls,retry_count,retry_code,retry_error,events",
+    [
+        (False, 1, 0, None, None, []),
+        (True, 2, 1, "http_503", "<REDACTED>", ["backend_open_retry"]),
+    ],
+)
+async def test_call_session_and_backend_share_one_clock_for_open_deadline(
+    log_capture,
+    fail_first,
+    calls,
+    retry_count,
+    retry_code,
+    retry_error,
+    events,
+):
+    """Session and backend share one Clock across open, retry, and opened."""
+    actual = await _run_shared_clock_open(log_capture, fail_first=fail_first)
+    log_capture.verify_events(events)
+    want = dict(
+        ok=True,
+        calls=calls,
+        state=_S.ACTIVE,
+        opened=1,
+        start_paused=False,
+        media=[_PCMU_MEDIA],
+        violations=0,
+        retry_count=retry_count,
+        retry_code=retry_code,
+        retry_error=retry_error,
+        readiness_events=1,
+        readiness_errors=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+    harness.verify_log_absent(log_capture, text=_CANARY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant,aborted,readiness_events",
+    [("setup_error", True, 1), ("invalid_input", False, 0)],
+)
+async def test_setup_task_cancel_during_failure_disconnect_finalizes_call(
+    log_capture, variant, aborted, readiness_events
+):
+    """Cancelled setup failure still emits call_end, unregisters, and aborts."""
+    actual = await _run_cancel_during_setup_failure(
+        log_capture, variant=variant
+    )
+    log_capture.verify_events(["call_end"])
+    want = dict(
+        state=_S.CLOSED,
+        call_ends=1,
+        cause=variant,
+        unreg=1,
+        aborted=aborted,
+        readiness_events=readiness_events,
+        readiness_errors=0,
+        timers=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
