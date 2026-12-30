@@ -153,6 +153,30 @@ class FakeCesServer:
         return sum(1 for c in self.connections if not c.closed.is_set())
 
 
+class FakeCesAuthClient:
+    """Leaf fake `AuthClient` counting token lookups without network RPCs."""
+
+    token_calls = 0
+
+    async def get_project_id(self) -> str:
+        return "p1"
+
+    async def get_token(self) -> str:
+        self.token_calls += 1
+        return "fake-token"
+
+
+class RefusingCesConnect:
+    """Leaf fake `WebSocketConnect` counting dials and failing if invoked."""
+
+    calls = 0
+
+    async def __call__(self, uri: str, **kwargs: Any) -> Any:
+        del uri, kwargs
+        self.calls += 1
+        raise AssertionError("connect must not be called")
+
+
 class FakeCesTransport:
     """In-memory CES transport leaf fake with programmable send faults."""
 

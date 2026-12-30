@@ -31,10 +31,38 @@ from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
 from tests.fakes import genesys_peer
+from tests.fakes import telemetry
+
+_AGENT = "projects/p1/locations/us/apps/app1"
+_DEPLOY = f"{_AGENT}/deployments/dep1"
 
 
 def _log_extra(log_type: str, data=None) -> dict:
     return {"log_type": log_type, **(data or {})}
+
+
+def _backend_with_fake_deps():
+    auth, dial = ces_server.FakeCesAuthClient(), ces_server.RefusingCesConnect()
+    deps = ces_websocket.CesBackendDeps(connect=dial, auth_client=auth)
+    return ces_websocket.CesWebSocketBackend(_log_extra, deps=deps), deps
+
+
+def _verify_prepare(cap, deps, *, log_type, field, warnings, absent) -> None:
+    cap.verify_events([log_type])
+    last = [e for e in cap.events if e.log_type == log_type][-1]
+    assert last.record.get("field") == field, cap.dump_once()
+    warns = sum(e.level == "WARNING" for e in cap.events)
+    assert warns == warnings, cap.dump_once()
+    assert absent not in str(cap.events), cap.dump_once()
+    assert deps.auth_client.token_calls == 0, cap.dump_once()
+    assert deps.connect.calls == 0, cap.dump_once()
+
+
+@pytest.fixture(name="log_capture")
+def _log_capture_fixture():
+    cap = telemetry.LogCapture("src.backends.ces_websocket").attach()
+    yield cap
+    cap.detach()
 
 
 def _backend_receiving(message) -> ces_websocket.CesWebSocketBackend:
@@ -221,6 +249,62 @@ async def test_legacy_send_dtmf_failure_sends_one_error_report_and_stays_open():
         " 'errorMessage': 'Failed to send DTMF',"
         " 'source': 'CESWS.send_dtmf'}"
     ]
+
+
+def test_session_start_mode_neutral_and_ces_session_id_property():
+    """prepare(SessionStart) sets ces_session_id and agent_session_id."""
+    backend, _ = _backend_with_fake_deps()
+    backend.prepare(
+        base.SessionStart(
+            session_id="s42", input_variables={"_deployment_id": _DEPLOY}
+        )
+    )
+    assert backend.ces_session_id == f"{_AGENT}/sessions/s42"
+    assert backend.agent_session_id == backend.ces_session_id
+
+
+def test_prepare_rejects_missing_agent_and_deployment_id_before_any_network_io(
+    log_capture,
+):
+    """Missing agent and deployment fails in prepare before any RPC."""
+    backend, deps = _backend_with_fake_deps()
+    with pytest.raises(base.BackendInputError) as exc_info:
+        backend.prepare(
+            base.SessionStart(session_id="s1", input_variables={"x": "canary"})
+        )
+    assert exc_info.value.caller_info == base.INFO_MISSING_AGENT_OR_DEPLOYMENT
+    _verify_prepare(
+        log_capture,
+        deps,
+        log_type="input_error",
+        field="_deployment_id",
+        warnings=1,
+        absent="canary",
+    )
+
+
+def test_prepare_ignores_profile_id_without_echo_or_network_io(log_capture):
+    """Ignored _conversation_profile_id logs field only without network I/O."""
+    backend, deps = _backend_with_fake_deps()
+    backend.prepare(
+        base.SessionStart(
+            session_id="s2",
+            input_variables={
+                "_agent_id": _AGENT,
+                "_conversation_profile_id": "sec-77",
+            },
+        )
+    )
+    _verify_prepare(
+        log_capture,
+        deps,
+        log_type="input_ignored",
+        field="_conversation_profile_id",
+        warnings=0,
+        absent="sec-77",
+    )
+    assert backend.ces_session_id == f"{_AGENT}/sessions/s2"
+    assert backend.agent_session_id == backend.ces_session_id
 
 
 if __name__ == "__main__":
