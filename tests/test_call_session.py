@@ -1582,3 +1582,108 @@ async def test_end_drain_discards_backend_events_no_stall_or_halfclose_err(
         errors=0,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _call_end_metrics(logs: telemetry.LogCapture) -> dict[str, object]:
+    rec = next(e.record for e in logs.events if e.log_type == "call_end")
+    return dict(
+        duration_ms=rec.get("duration_ms"),
+        setup_ms=rec.get("setup_ms"),
+        agent_idle_ms=rec.get("agent_idle_ms"),
+    )
+
+
+async def _open_timed_call(h: harness.AdapterTestHarness):
+    async def timed_connect(uri: str, **kw):
+        await h.clock.advance(0.120)
+        return await h.ces_connect(uri, **kw)
+
+    gws = await h.start_v2(connect=timed_connect)
+    await h.exchange(harness.open_frame(), until="opened")
+    return gws, h.ces_server.connections[0]
+
+
+async def _run_metrics_before_open():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.clock.advance(0.050)
+        await gws.call.hangup(send_closed=True)
+        return _call_end_metrics(h.logs), h.logs
+
+
+async def _run_metrics_invalid_input():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame(iv={}))
+        await _wait_call_end(h)
+        return _call_end_metrics(h.logs), h.logs
+
+
+async def _run_metrics_no_audio():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_timed_call(h)
+        await h.clock.advance(0.400)
+        await h.exchange(harness.close_frame(), until="closed")
+        await ces.connection.close(1000, "")
+        await _wait_call_end(h)
+        return _call_end_metrics(h.logs), h.logs
+
+
+async def _run_metrics_audio_idle():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_timed_call(h)
+        await h.clock.advance(0.200)
+        await ces.send_audio(160)
+        await h.wait_until(
+            lambda: gws.call._timing.last_agent_activity_at is not None
+        )
+        await h.clock.advance(0.300)
+        await h.exchange(harness.close_frame(), until="closed")
+        await ces.connection.close(1000, "")
+        await _wait_call_end(h)
+        return _call_end_metrics(h.logs), h.logs
+
+
+async def _run_metrics_agent_end():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_timed_call(h)
+        await h.clock.advance(0.200)
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_call_end(h)
+        return _call_end_metrics(h.logs), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "expected"),
+    [
+        (
+            _run_metrics_before_open,
+            dict(duration_ms=50, setup_ms=None, agent_idle_ms=None),
+        ),
+        (
+            _run_metrics_invalid_input,
+            dict(duration_ms=0, setup_ms=None, agent_idle_ms=None),
+        ),
+        (
+            _run_metrics_no_audio,
+            dict(duration_ms=520, setup_ms=120, agent_idle_ms=None),
+        ),
+        (
+            _run_metrics_audio_idle,
+            dict(duration_ms=620, setup_ms=120, agent_idle_ms=300),
+        ),
+        (
+            _run_metrics_agent_end,
+            dict(duration_ms=320, setup_ms=120, agent_idle_ms=0),
+        ),
+    ],
+)
+async def test_call_end_metrics_measure_duration_setup_and_agent_idle(
+    runner, expected
+):
+    """call_end metrics measure duration, setup, and agent_idle accurately."""
+    actual, logs = await runner()
+    logs.verify_events(["call_end"])
+    harness.verify_contract_terms(actual, expected=expected, logs=logs)

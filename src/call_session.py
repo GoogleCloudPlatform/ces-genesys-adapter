@@ -46,6 +46,8 @@ HANGUP_WRAPUP_TIMEOUT_S = 5.0
 PACER_DRAIN_TIMEOUT_S = 25.0
 # Longest wait for agent audio to finish playing before `disconnect`.
 PLAYBACK_DRAIN_CAP_S = 1.5
+_MAX_LOGGED_DROPPED_KEYS = 64
+_MAX_LOGGED_KEY_LEN = 128
 
 CALL_END_CAUSES = (
     "agent_end",
@@ -1056,6 +1058,9 @@ class CallSession:
         """Finalizes the call after `_listen_v2` exits."""
         if self._state in _TERMINAL_OR_ENDING_STATES:
             return
+        if self.endsession_received:
+            await self._finish_agent_end_v2()
+            return
         await self._fail_mid_call(_unexpected_stream_end_error(None))
 
     async def _dispatch_v2(self, event: base.BackendEvent | None) -> bool:
@@ -1066,6 +1071,23 @@ class CallSession:
         if handler is None:
             return True
         return await handler(self, event)
+
+    async def _finish_agent_end_v2(self) -> None:
+        """Runs agent-end teardown: cancel rollover, drain, disconnect."""
+        if not self._claim_ending("agent_end"):
+            return
+        await self._cancel_tasks_for_ending()
+        if not await self._drain_for_ending():
+            return
+        if not self._teardown.genesys_closed.is_set():
+            output_vars = self._encode_and_log_output_variables(
+                self._final_params
+            )
+            await self._send_completed_disconnect(output_vars)
+        record = CallEndRecord(
+            cause="agent_end", end_kind=self._teardown.end_kind or "end"
+        )
+        await self._complete_ending(record, "agent_end_finish")
 
     async def _drain_for_ending(self) -> bool:
         """Drains final agent audio; returns False if preempted by shutdown."""
@@ -1099,6 +1121,15 @@ class CallSession:
         while await self._backend.receive() is not None:
             pass
 
+    async def _complete_ending(
+        self, record: CallEndRecord, task_name: str
+    ) -> None:
+        """Closes ENDING state, logs `call_end`, and submits finish."""
+        self._close_call(record)
+        await self._submit_detached_teardown(
+            self._backend.finish(), name=task_name
+        )
+
     async def _drain_pacer_for_end(self) -> None:
         """Drains final agent audio up to 25 s / 1.5 s playout cap."""
         await self._pacer.drain_and_wait(
@@ -1106,6 +1137,43 @@ class CallSession:
             total_timeout_s=PACER_DRAIN_TIMEOUT_S,
             sleep=self._clock.sleep,
         )
+
+    async def _send_completed_disconnect(
+        self, output_variables: Mapping[str, str]
+    ) -> None:
+        """Sends completed AudioHook `disconnect` before backend close."""
+        await self._genesys.send_disconnect(
+            "completed",
+            output_variables=output_variables or None,
+        )
+
+    def _encode_and_log_output_variables(
+        self, raw_vars: Mapping[str, Any]
+    ) -> dict[str, str]:
+        """Encodes output variables under 32 KiB cap and logs truncations."""
+        kept, dropped = base.encode_output_variables(raw_vars)
+        if not dropped:
+            return kept
+        logged = [
+            key[:_MAX_LOGGED_KEY_LEN]
+            for key in dropped[:_MAX_LOGGED_DROPPED_KEYS]
+        ]
+        truncated = len(dropped) > _MAX_LOGGED_DROPPED_KEYS or any(
+            len(key) > _MAX_LOGGED_KEY_LEN
+            for key in dropped[:_MAX_LOGGED_DROPPED_KEYS]
+        )
+        logger.warning(
+            "Output variables exceeded 32 KiB cap; entries dropped",
+            extra=self.log_extra(
+                "output_variables_truncated",
+                {
+                    "dropped_count": len(dropped),
+                    "dropped_keys": logged,
+                    "keys_truncated": truncated,
+                },
+            ),
+        )
+        return kept
 
     async def _handle_barge_in_v2(self, event: base.BargeIn) -> bool:
         """Clears pacer on barge-in (even while ROLLING) and notifies peer."""
@@ -1132,6 +1200,18 @@ class CallSession:
         self._pacer.on_turn_complete()
         return True
 
+    async def _handle_end_of_interaction_v2(
+        self, event: base.EndOfInteraction
+    ) -> bool:
+        """Records agent-end metadata and stops v2 listen loop."""
+        self._timing.last_agent_activity_at = self._clock.now()
+        self._teardown.end_kind = event.kind
+        self.endsession_received = True
+        if not self._genesys.disconnect_initiated:
+            self._final_params = dict(event.output_variables)
+        self.backend_data_received.set()
+        return False
+
     async def _handle_stream_ended_v2(self, event: base.StreamEnded) -> bool:
         """Routes unexpected v2 stream closure to fatal teardown."""
         if not self._is_end_pending():
@@ -1154,16 +1234,16 @@ class CallSession:
         base.BargeIn: _handle_barge_in_v2,
         base.AudioOut: _handle_audio_out_v2,
         base.TurnComplete: _handle_turn_complete_v2,
+        base.EndOfInteraction: _handle_end_of_interaction_v2,
         base.StreamEnded: _handle_stream_ended_v2,
         base.BackendError: _handle_backend_error,
     }
 
     async def _finish_agent_end(self) -> None:
-        """Agent-ends teardown: play out, disconnect, then close (TC-7.1).
-
-        The end of session applies only after the audio queued before it has
-        played, and nothing waits for further backend messages.
-        """
+        """Agent-ends teardown: cancel rollover, drain, disconnect, finish."""
+        if self._is_v2():
+            await self._finish_agent_end_v2()
+            return
         logger.info(
             "CES endSession: draining final audio before disconnect",
             extra=self.log_extra("ces_endsession_wait_audio"),

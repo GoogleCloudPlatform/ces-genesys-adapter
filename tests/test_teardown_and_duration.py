@@ -14,6 +14,7 @@
 
 """Contract tests for hangup teardown, setup cancellation, and caps."""
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -343,5 +344,129 @@ async def test_hangup_send_event_fault_logs_exc_type_and_still_finishes(
         err_level="ERROR",
         half_close=True,
         ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_disconnect_before_ces_close():
+    h = (
+        harness.AdapterTestHarness.ces_default()
+        .with_slow_ces_close()
+        .with_send_order_tap()
+    )
+    async with h:
+        _, ces = await _open_call(h)
+        await ces.send({"endSession": {"metadata": {"params": {"k": "v"}}}})
+        await asyncio.wait_for(h.ces_close_started.wait(), 2.0)
+        disc_before_close = (
+            bool(h.genesys.messages("disconnect")) and not ces.closed.is_set()
+        )
+        h.release_ces_close()
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_end(h)
+        order = [
+            ev
+            for ev in h.send_order
+            if ev in ("genesys:disconnect", "ces:close")
+        ]
+        return {
+            **h.call_outcome(),
+            "order": order,
+            "disc_before_close": disc_before_close,
+        }, h.logs
+
+
+async def _start_agent_end_drain(h: harness.AdapterTestHarness):
+    gws, ces = await _open_call(h)
+    await ces.send_audio(8000)
+    await h.wait_until(
+        lambda: gws.call.pacer.queued_bytes > 0
+        or gws.call.pacer.queued_chunks > 0
+    )
+    queued_before = (
+        gws.call.pacer.queued_bytes > 0 or gws.call.pacer.queued_chunks > 0
+    )
+    await ces.send({"endSession": {}})
+    await h.wait_until(lambda: gws.call.state is call_session.CallState.ENDING)
+    return gws, ces, queued_before
+
+
+async def _finish_drain_halt(h, gws, ces, queued_before: bool):
+    await _wait_end(h)
+    await h.wait_until(ces.closed.is_set)
+    h.genesys.end()
+    await h.wait_until(lambda: h.clock.pending_timers == 0)
+    end_rec = next(e.record for e in h.logs.events if e.log_type == "call_end")
+    return {
+        **h.call_outcome(),
+        "end_kind": end_rec.get("end_kind"),
+        "disc_event": _has_disc_event(ces.received),
+        "queued_before_halt": queued_before,
+        "audio_cut_short": h.genesys.audio_bytes() < 8000,
+        "queued_after_halt": gws.call.pacer.queued_bytes,
+        "timers": h.clock.pending_timers,
+    }, h.logs
+
+
+async def _run_close_during_agent_end_drain():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces, queued_before = await _start_agent_end_drain(h)
+        h.genesys.push(harness.close_frame())
+        return await _finish_drain_halt(h, gws, ces, queued_before)
+
+
+async def _run_drop_during_agent_end_drain():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces, queued_before = await _start_agent_end_drain(h)
+        h.genesys.drop(_drop_err(1006))
+        return await _finish_drain_halt(h, gws, ces, queued_before)
+
+
+@pytest.mark.asyncio
+async def test_agent_end_sends_disconnect_before_backend_close_handshake():
+    """Slow CES close handshake does not delay completed disconnect."""
+    out, logs = await _run_disconnect_before_ces_close()
+    logs.verify_events(["call_end"])
+    want = dict(
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"k": "v"},
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        order=["genesys:disconnect", "ces:close"],
+        disc_before_close=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "closed"),
+    [
+        (_run_close_during_agent_end_drain, 1),
+        (_run_drop_during_agent_end_drain, 0),
+    ],
+)
+async def test_genesys_close_during_agent_end_drain_keeps_agent_end(
+    runner, closed
+):
+    """Caller close or drop during agent-end drain keeps agent_end cause."""
+    out, logs = await runner()
+    logs.verify_events(["call_end"])
+    want = dict(
+        closed=closed,
+        disc_reason=None,
+        disc_info=None,
+        disc_vars=None,
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        end_kind="end",
+        disc_event=False,
+        queued_before_halt=True,
+        audio_cut_short=True,
+        queued_after_halt=0,
+        timers=0,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
