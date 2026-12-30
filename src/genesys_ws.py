@@ -24,6 +24,7 @@ from collections.abc import Callable, Coroutine, Mapping
 import dataclasses
 import json
 import logging
+import re
 from typing import Any, Protocol
 
 from starlette import websockets as starlette_websockets
@@ -41,6 +42,31 @@ logger = logging.getLogger(__name__)
 PROBE_CONVERSATION_ID = "00000000-0000-0000-0000-000000000000"
 _EXPECTED_CLOSE_CODES = (1000, 1001, 1005)
 _ABNORMAL_CLOSE_CODE = 1006
+_MAX_ERROR_KEYS = 64
+_MAX_ERROR_KEY_LEN = 128
+_MESSAGE_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _safe_message_type(message_type: Any) -> str:
+    """Returns validated AudioHook message type or `invalid`."""
+    if isinstance(message_type, str) and _MESSAGE_TYPE_RE.match(message_type):
+        return message_type
+    return "invalid"
+
+
+def _collect_key_paths(data: Mapping[str, Any]) -> tuple[list[str], bool]:
+    """Collects two-level key paths capped at 64 entries and 128 chars."""
+    raw: list[str] = []
+    for key, value in data.items():
+        if isinstance(value, Mapping) and value:
+            raw.extend(f"{key}.{sub}" for sub in value)
+        else:
+            raw.append(str(key))
+    truncated = len(raw) > _MAX_ERROR_KEYS or any(
+        len(p) > _MAX_ERROR_KEY_LEN for p in raw[:_MAX_ERROR_KEYS]
+    )
+    return [p[:_MAX_ERROR_KEY_LEN] for p in raw[:_MAX_ERROR_KEYS]], truncated
+
 
 # Keeps detached tasks referenced until they finish.
 _background_tasks: set[asyncio.Task[None]] = set()
@@ -309,12 +335,8 @@ class GenesysWS:
             )
         self._schedule_drop_teardown()
 
-    async def handle_text_message(self, message: str) -> None:
-        """Handles one AudioHook text message.
-
-        Args:
-          message: The raw JSON message.
-        """
+    async def _parse_text_json(self, message: str) -> dict[str, Any] | None:
+        """Logs raw inbound frame and decodes JSON; sends error on failure."""
         logger.info(
             "Received text message from Genesys",
             extra=self._log_extra(
@@ -322,7 +344,7 @@ class GenesysWS:
             ),
         )
         try:
-            data = json.loads(message)
+            return json.loads(message)
         except json.JSONDecodeError:
             logger.error(
                 "Error decoding JSON from Genesys",
@@ -331,6 +353,12 @@ class GenesysWS:
                 ),
             )
             await self.send_disconnect("error", "Invalid JSON received")
+            return None
+
+    async def handle_text_message(self, message: str) -> None:
+        """Handles one AudioHook text message."""
+        data = await self._parse_text_json(message)
+        if data is None:
             return
         message_type = data.get("type")
         logger.info(
@@ -341,46 +369,106 @@ class GenesysWS:
         )
         self.last_client_sequence_number = data.get("seq")
         self.client_session_id = data.get("id")
-        await self._dispatch(message_type, data)
+        await self._dispatch(message_type, data, len(message.encode("utf-8")))
 
-    async def _dispatch(self, message_type: str, data: dict[str, Any]) -> None:
-        if message_type == "open":
-            await self._on_open(data.get("parameters", {}))
-        elif message_type == "ping":
-            logger.info(
-                "Received 'ping' message from Genesys",
-                extra=self._log_extra("genesys_recv_ping"),
-            )
-            await self.send_message(self._reply("pong"))
-        elif message_type in ("playback_started", "playback_completed"):
-            logger.info(
-                "Received %s from Genesys",
-                message_type.replace("_", "-"),
-                extra=self._log_extra(
-                    f"genesys_recv_{message_type}", {"data": data}
-                ),
-            )
-            if message_type == "playback_completed":
-                self.call.on_playback_completed()
-        elif message_type in ("paused", "resumed", "discarded"):
-            await self._on_pause_state(message_type, data)
-        elif message_type == "dtmf":
-            await self._on_dtmf(data)
-        elif message_type == "close":
-            await self._on_close()
-        elif message_type == "update":
-            logger.info(
-                "Received update message from Genesys",
-                extra=self._log_extra("genesys_recv_update", {"data": data}),
-            )
-        else:
-            logger.info(
-                "Received unhandled message type from Genesys",
-                extra=self._log_extra(
-                    "genesys_recv_unhandled",
-                    {"message_type": message_type, "data": data},
-                ),
-            )
+    async def _on_ping(self, data: Mapping[str, Any]) -> None:
+        del data
+        logger.info(
+            "Received 'ping' message from Genesys",
+            extra=self._log_extra("genesys_recv_ping"),
+        )
+        await self.send_message(self._reply("pong"))
+
+    async def _on_playback_event(
+        self, message_type: str, data: Mapping[str, Any]
+    ) -> None:
+        logger.info(
+            "Received %s from Genesys",
+            message_type.replace("_", "-"),
+            extra=self._log_extra(
+                f"genesys_recv_{message_type}", {"data": data}
+            ),
+        )
+        if message_type == "playback_completed":
+            self.call.on_playback_completed()
+
+    async def _on_update(self, data: Mapping[str, Any]) -> None:
+        logger.info(
+            "Received update message from Genesys",
+            extra=self._log_extra("genesys_recv_update", {"data": data}),
+        )
+
+    async def _on_error_frame(
+        self, data: Mapping[str, Any], raw_bytes: int
+    ) -> None:
+        """Logs inbound AudioHook `error` frame via `genesys_recv_error`."""
+        params = data.get("parameters")
+        raw = params.get("code") if isinstance(params, Mapping) else None
+        code = (
+            raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+        )
+        keys, truncated = _collect_key_paths(data)
+        fields: dict[str, Any] = {
+            "code": code,
+            "keys": keys,
+            "bytes": raw_bytes,
+            "keys_truncated": truncated,
+        }
+        if settings.settings.log_unredacted_data:
+            fields["data"] = dict(data)
+        logger.warning(
+            "Received error frame from Genesys",
+            extra=self._log_extra("genesys_recv_error", fields),
+        )
+
+    def _handle_post_disconnect_text(self, message_type: Any) -> None:
+        """Logs `genesys_unexpected_message` for ignored frames."""
+        state = self.call.state.value if self.call is not None else "closed"
+        extra = self._log_extra(
+            "genesys_unexpected_message",
+            {"message_type": _safe_message_type(message_type), "state": state},
+        )
+        logger.warning("Ignored unexpected Genesys text message", extra=extra)
+
+    async def _dispatch_known(
+        self, message_type: str, data: Mapping[str, Any], raw_bytes: int
+    ) -> bool:
+        """Dispatches known AudioHook message types; False if unknown."""
+        handlers: Mapping[str, Callable[[], Coroutine[Any, Any, None]]] = {
+            "open": lambda: self._on_open(data.get("parameters", {})),
+            "ping": lambda: self._on_ping(data),
+            "dtmf": lambda: self._on_dtmf(data),
+            "close": self._on_close,
+            "update": lambda: self._on_update(data),
+            "error": lambda: self._on_error_frame(data, raw_bytes),
+            "playback_started": lambda: self._on_playback_event(
+                message_type, data
+            ),
+            "playback_completed": lambda: self._on_playback_event(
+                message_type, data
+            ),
+            "paused": lambda: self._on_pause_state(message_type, data),
+            "resumed": lambda: self._on_pause_state(message_type, data),
+            "discarded": lambda: self._on_pause_state(message_type, data),
+        }
+        handler = handlers.get(message_type)
+        if handler is None:
+            return False
+        await handler()
+        return True
+
+    async def _dispatch(
+        self, message_type: str, data: dict[str, Any], raw_bytes: int
+    ) -> None:
+        if await self._dispatch_known(message_type, data, raw_bytes):
+            return
+        logger.info(
+            "Received unhandled message type from Genesys",
+            extra=self._log_extra(
+                "genesys_recv_unhandled",
+                {"message_type": message_type, "data": data},
+            ),
+        )
 
     async def _on_pause_state(
         self, message_type: str, data: Mapping[str, Any]
@@ -552,9 +640,15 @@ class GenesysWS:
         )
         return selected_media
 
+    def _on_duplicate_open(self) -> None:
+        """Logs unexpected duplicate `open` in v2 mode without re-opening."""
+        if self._is_v2_mode():
+            self._handle_post_disconnect_text("open")
+
     async def _on_open(self, parameters: Mapping[str, Any]) -> None:
         """Orchestrates AudioHook `open`: dedup, media, probe, or setup."""
         if self._open_received:
+            self._on_duplicate_open()
             return
         self._open_received = True
         self.conversation_id = parameters.get("conversationId")
@@ -782,7 +876,13 @@ class GenesysWS:
         info: str | None = None,
         output_variables: Mapping[str, Any] | None = None,
     ) -> None:
-        """Sends AudioHook `disconnect`; closes legacy calls before sending."""
+        """Sends AudioHook `disconnect`; closes legacy calls before sending.
+
+        Args:
+          reason: AudioHook disconnect reason (`completed`, `error`, etc.).
+          info: Optional fixed caller-facing info string.
+          output_variables: Optional key/value map forwarded to Architect.
+        """
         if self.disconnect_initiated:
             logger.info(
                 "Disconnect already in progress, skipping duplicate call",
@@ -790,6 +890,7 @@ class GenesysWS:
             )
             return
         self.disconnect_initiated = True
+        var_keys = sorted(output_variables) if output_variables else None
         logger.info(
             "Preparing to send disconnect",
             extra=self._log_extra(
@@ -797,23 +898,23 @@ class GenesysWS:
                 {
                     "reason": reason,
                     "info": info,
-                    "output_variables": output_variables,
+                    "output_variables": var_keys,
                 },
             ),
         )
-        parameters = self._build_disconnect_params(
-            reason, info, output_variables
+        msg = self._reply(
+            "disconnect",
+            self._build_disconnect_params(reason, info, output_variables),
         )
-        disconnect_message = self._reply("disconnect", parameters)
         await self._close_legacy_call_for_disconnect()
         logger.info(
             "Sending disconnect message to Genesys",
             extra=self._log_extra(
                 "genesys_send_disconnect",
-                {"disconnect_message": redaction.redact(disconnect_message)},
+                {"disconnect_message": redaction.redact(msg)},
             ),
         )
-        await self.send_message(disconnect_message)
+        await self.send_message(msg)
 
     def get_next_server_sequence_number(self) -> int:
         """Increments and returns the server sequence number."""
