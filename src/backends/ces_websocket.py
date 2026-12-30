@@ -29,6 +29,7 @@ from urllib import parse as urllib_parse
 import websockets
 from websockets import protocol
 
+from src import audio as audio_lib
 from src import auth
 from src import redaction
 from src.backends import base
@@ -218,6 +219,10 @@ class _AuthFetchError(Exception):
 
 class _AttemptDeadlineError(TimeoutError):
     """Clock-driven timeout expiry for bounded setup, rollover, or teardown."""
+
+
+class _ReplayClosedError(Exception):
+    """Internal signal that a replacement socket closed during kept replay."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -736,6 +741,7 @@ class CesWebSocketBackend:
         # Sockets finish() has detached but not yet torn down; abort() and
         # finish()'s own `finally` abort whatever is still here.
         self._finishing: list[_SocketSlot] = []
+        self._kept_input = audio_lib.OrderedInputBuffer()
         self._rollover = _RolloverState()
         self._flags = _LifecycleFlags()
 
@@ -1218,10 +1224,12 @@ class CesWebSocketBackend:
         self._confirm_slot(slot)
 
     def _confirm_slot(self, slot: _SocketSlot) -> None:
-        """Atomically confirms `slot` and promotes confirmed replacement."""
+        """Atomically confirms `slot`, clears kept input, and swaps rollover."""
         if not slot.mark_confirmed():
             return
         self._cancel_quiet_nowait(slot)
+        self._flush_kept_dropped_log()
+        self._clear_confirmed_kept_input()
         if slot.role is _SocketRole.REPLACEMENT and slot is self._pending:
             self._promote_confirmed_replacement(slot)
 
@@ -1231,6 +1239,18 @@ class CesWebSocketBackend:
         task = slot.quiet_task
         if task is not None and task is not asyncio.current_task():
             task.cancel()
+
+    def _clear_confirmed_kept_input(self) -> None:
+        """Clears kept input, preserving unsent replay tail during replay."""
+        if not self._rollover.replaying:
+            self._kept_input.clear()
+            return
+        self._kept_input.discard_prefix(
+            self._rollover.replayed_audio_bytes,
+            self._rollover.replayed_dtmf_count,
+        )
+        self._rollover.replayed_audio_bytes = 0
+        self._rollover.replayed_dtmf_count = 0
 
     def _promote_confirmed_replacement(self, slot: _SocketSlot) -> None:
         """Swaps confirmed replacement into `_active`, logs, and retires old."""
@@ -1384,6 +1404,7 @@ class CesWebSocketBackend:
     async def _handle_unconfirmed_first_close(self, info: _CloseInfo) -> None:
         """Ends call with no second socket on first-socket pre-confirm close."""
         self._active = None
+        self._clear_kept_input()
         await self._receive_queue.put(
             _classify_unconfirmed_first_close(info.code, info.reason)
         )
@@ -1540,13 +1561,14 @@ class CesWebSocketBackend:
     async def _run_rollover_attempts(
         self, url: str, prepared: _PreparedSession, deadline: float
     ) -> None:
-        """Runs bounded rollover attempts until a replacement opens."""
+        """Runs bounded rollover attempts until a replacement can flush."""
         while True:
             await self._prepare_next_attempt(deadline)
             slot = await self._try_open_replacement(url, prepared, deadline)
             if slot is None:
                 continue
-            return
+            if await self._replay_on_replacement(slot, deadline):
+                return
 
     async def _prepare_next_attempt(self, deadline: float) -> None:
         """Enforces attempt/time budget, waits backoff, increments counter."""
@@ -1652,6 +1674,111 @@ class CesWebSocketBackend:
             self._build_rollover_record("retrying", failure.status, None)
         )
 
+    async def _replay_on_replacement(
+        self, slot: _SocketSlot, deadline: float
+    ) -> bool:
+        """Replays kept input at 2x; returns False to retry on close."""
+        items = self._kept_input.peek_items()
+        closed_mid_replay = await self._run_kept_replay(slot, items)
+        if not closed_mid_replay and not slot.closed_event.is_set():
+            return True
+        if slot.confirmed:
+            return True
+        await self._handle_in_call_replacement_close(slot, deadline)
+        return False
+
+    async def _run_kept_replay(
+        self, slot: _SocketSlot, items: list[audio_lib.InputItem]
+    ) -> bool:
+        """Streams `items` at 2x without re-recording; True if socket closed."""
+        if not items:
+            return False
+        self._rollover.begin_replay()
+        cfg = audio_lib.ReplayConfig(
+            clock=self._clock.now, sleep=self._clock.sleep
+        )
+        try:
+            await audio_lib.pace_replay(
+                items,
+                lambda chunk: self._replay_send_item(
+                    slot,
+                    {
+                        "realtimeInput": {
+                            "audio": base64.b64encode(chunk).decode("utf-8")
+                        }
+                    },
+                    audio_bytes=len(chunk),
+                ),
+                lambda digit: self._replay_send_item(
+                    slot, {"realtimeInput": {"dtmf": digit}}
+                ),
+                config=cfg,
+            )
+            return False
+        except _ReplayClosedError:
+            return True
+        finally:
+            self._rollover.end_replay()
+
+    async def _replay_send_item(
+        self,
+        slot: _SocketSlot,
+        frame: Mapping[str, Any],
+        *,
+        audio_bytes: int = 0,
+    ) -> None:
+        """Sends one replayed frame and tracks/consumes prefix after send."""
+        if slot.closed or not _is_slot_open(slot):
+            raise _ReplayClosedError()
+        if slot.first_input_at is None:
+            slot.first_input_at = self._clock.now()
+        try:
+            await slot.socket.send(json.dumps(frame))
+        except websockets.exceptions.ConnectionClosed as err:
+            raise _ReplayClosedError() from err
+        self._record_replayed_progress(slot, audio_bytes)
+
+    def _record_replayed_progress(
+        self, slot: _SocketSlot, audio_bytes: int
+    ) -> None:
+        """Consumes prefix once confirmed, else increments replay counters."""
+        dtmf_inc = 0 if audio_bytes > 0 else 1
+        if slot.confirmed:
+            self._kept_input.discard_prefix(audio_bytes, dtmf_inc)
+            return
+        self._rollover.replayed_audio_bytes += audio_bytes
+        self._rollover.replayed_dtmf_count += dtmf_inc
+
+    async def _handle_in_call_replacement_close(
+        self, slot: _SocketSlot, deadline: float
+    ) -> None:
+        """Waits for reader close metadata and logs retry or raises fatal."""
+        self._check_not_closing()
+        info = await self._await_slot_close_info(slot)
+        retryable = not info.fatal and is_retryable_rollover_close(
+            info.code, info.reason
+        )
+        self._handle_attempt_failure(
+            _failure_from_close(info.code, info.reason), retryable, deadline
+        )
+
+    async def _await_slot_close_info(self, slot: _SocketSlot) -> _CloseInfo:
+        """Awaits `slot.closed_event` briefly so reader close metadata lands."""
+        if not slot.closed_event.is_set():
+            try:
+                await _await_with_clock_timeout(
+                    slot.closed_event.wait(), CLOSE_TIMEOUT_S, self._clock
+                )
+            except TimeoutError:
+                self._retire_timed_out_slot(slot)
+        return slot.close_info or _CloseInfo(_ABNORMAL_CLOSE_CODE, "")
+
+    def _retire_timed_out_slot(self, slot: _SocketSlot) -> None:
+        """Detaches `slot` from `_pending` and schedules its retirement."""
+        if self._pending is slot:
+            self._pending = None
+        self._schedule_slot_retirement(slot, abort_socket=True)
+
     def _raise_terminal_rollover(
         self, outcome: str, failure: _RolloverFailure | None = None
     ) -> None:
@@ -1672,22 +1799,24 @@ class CesWebSocketBackend:
     def _end_rollover_with_failure(
         self, outcome: str, failure: _RolloverFailure
     ) -> None:
-        """Logs terminal rollover outcome and clears rollover state."""
+        """Logs terminal rollover outcome, flushes drops, clears state."""
         self._emit_rollover_log(
             self._build_rollover_record(outcome, failure.status, None)
         )
+        self._clear_kept_input()
         self._rollover.reset()
 
     async def _on_rollover_cancelled(self) -> None:
         """Handles call-end cancel: cleans state synchronously, aborts slot."""
         self._emit_rollover_cancelled_if_active()
+        self._clear_kept_input()
         pending = self._pending
         self._pending = None
         if pending is not None:
             await self._teardown_slot(pending, abort_socket=True)
 
     async def _on_rollover_unexpected_error(self, err: Exception) -> None:
-        """Logs `failed` and aborts any installed replacement slot."""
+        """Logs `failed`, clears kept input, and aborts the replacement."""
         logger.error(
             "CES rollover failed unexpectedly",
             extra=self._log_extra(
@@ -1698,6 +1827,7 @@ class CesWebSocketBackend:
             self._end_rollover_with_failure(
                 "failed", _INTERNAL_ROLLOVER_FAILURE
             )
+        self._clear_kept_input()
         pending, self._pending = self._pending, None
         if pending is not None:
             await self._teardown_slot(pending, abort_socket=True)
@@ -1753,6 +1883,25 @@ class CesWebSocketBackend:
                 "duration_ms": entry.duration_ms,
                 "gap_ms": entry.gap_ms,
             },
+        )
+
+    def _flush_kept_dropped_log(self) -> None:
+        """Emits one `input_buffer_dropped(buffer='kept')` if bytes evicted."""
+        dropped = self._kept_input.take_dropped_bytes()
+        if dropped > 0:
+            self._emit_kept_buffer_dropped(dropped)
+
+    def _clear_kept_input(self) -> None:
+        """Flushes dropped-byte warning then clears kept-input buffer."""
+        self._flush_kept_dropped_log()
+        self._kept_input.clear()
+
+    def _emit_kept_buffer_dropped(self, dropped_bytes: int) -> None:
+        """Logs `input_buffer_dropped` warning for the kept-input buffer."""
+        self._log(
+            logging.WARNING,
+            "input_buffer_dropped",
+            {"buffer": "kept", "dropped_bytes": dropped_bytes},
         )
 
     def _select_teardown_slot(self) -> _SocketSlot | None:
@@ -1886,7 +2035,8 @@ class CesWebSocketBackend:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _finalize_teardown_state(self) -> None:
-        """Enqueues queue EOF sentinel if v2 session was started."""
+        """Clears kept input and enqueues queue EOF sentinel if v2 active."""
+        self._clear_kept_input()
         if self._flags.v2_started:
             self._put_queue_sentinel_nowait()
 
@@ -2028,18 +2178,55 @@ class CesWebSocketBackend:
             )
             raise
 
-    async def send_audio(self, chunk: bytes) -> None:
-        """Sends caller PCMU audio on the active CES socket.
+    def _select_send_slot(
+        self, item: audio_lib.InputItem
+    ) -> _SocketSlot | None:
+        """Records input on unconfirmed/dying sockets before open check."""
+        slot = self._pending or self._active
+        if slot is None:
+            if self._rollover.active:
+                self._record_kept_item(item)
+            return None
+        if slot.goaway_received and self._pending is None:
+            self._record_kept_item(item)
+            return None
+        return self._prepare_slot_for_item(slot, item)
 
-        Contract: in=bytes; out=None; state=read-only;
+    def _prepare_slot_for_item(
+        self, slot: _SocketSlot, item: audio_lib.InputItem
+    ) -> _SocketSlot | None:
+        """Records kept input before open check and stamps `first_input_at`."""
+        if not slot.confirmed:
+            self._record_kept_item(item)
+        if not _is_slot_open(slot):
+            return None
+        if not slot.confirmed and slot.first_input_at is None:
+            slot.first_input_at = self._clock.now()
+        return slot
+
+    def _record_kept_item(self, item: audio_lib.InputItem) -> None:
+        """Appends one `InputItem` to `_kept_input`."""
+        if item.kind == "audio":
+            assert isinstance(item.data, bytes)
+            self._kept_input.append_audio(item.data)
+        else:
+            assert isinstance(item.data, str)
+            self._kept_input.append_dtmf(item.data)
+
+    async def send_audio(self, chunk: bytes) -> None:
+        """Sends caller PCMU audio, keeping input until socket confirmation.
+
+        Contract: in=bytes; out=None; state=_kept_input, slot.first_input_at;
         effects=WebSocket audio send; idempotency=non-idemp;
         errors=BackendSendError on non-close failure only.
         """
         if not self._flags.v2_started:
             await self._send_audio_legacy(chunk)
             return
-        slot = self._active
-        if not chunk or not _is_slot_open(slot):
+        if not chunk:
+            return
+        slot = self._select_send_slot(audio_lib.InputItem("audio", chunk))
+        if slot is None:
             return
         payload = base64.b64encode(chunk).decode("utf-8")
         await self._send_input_frame(
@@ -2047,17 +2234,19 @@ class CesWebSocketBackend:
         )
 
     async def send_dtmf(self, digit: str) -> None:
-        """Sends one DTMF digit on the active CES socket.
+        """Sends one DTMF digit, keeping input until socket confirmation.
 
-        Contract: in=digit str; out=None; state=read-only;
-        effects=WebSocket DTMF send; idempotency=non-idemp;
+        Contract: in=digit str; out=None; state=_kept_input,
+        slot.first_input_at; effects=WebSocket DTMF send; idempotency=non-idemp;
         errors=BackendSendError on non-close failure only.
         """
         if not self._flags.v2_started:
             await self._send_dtmf_legacy(digit)
             return
-        slot = self._active
-        if not digit or not _is_slot_open(slot):
+        if not digit:
+            return
+        slot = self._select_send_slot(audio_lib.InputItem("dtmf", digit))
+        if slot is None:
             return
         await self._send_input_frame(
             slot.socket, {"realtimeInput": {"dtmf": digit}}, is_dtmf=True
