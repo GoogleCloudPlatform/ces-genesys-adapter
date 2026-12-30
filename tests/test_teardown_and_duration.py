@@ -24,6 +24,7 @@ from websockets import frames as ws_frames
 from src import call_session
 from src import pacer
 from src import settings
+from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import harness
 
@@ -136,12 +137,9 @@ async def _run_hangup_half_close_drain():
         timers_before = h.clock.pending_timers
         await ces.send({"sessionOutput": {}})
         await h.wait_until(lambda: h.clock.pending_timers < timers_before)
-        timers_confirmed = h.clock.pending_timers
         h.genesys.push(harness.close_frame())
         await ces.wait_for(lambda m: "clientHalfClose" in m)
-        await h.wait_until(
-            lambda: h.clock.pending_timers >= timers_confirmed + 2
-        )
+        await h.wait_until(lambda: h.clock.pending_timers >= 2)
         await h.clock.advance(4.9)
         open_at_49 = not ces.closed.is_set()
         await h.clock.advance(0.1)
@@ -657,4 +655,127 @@ async def test_duplicate_open_during_opening_and_active_ignored_with_warning(
     out, logs = await runner()
     logs.verify_events(["genesys_unexpected_message"])
     want = dict(connect_calls=1, msg_type="open", state=state, warnings=1)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _open_call_delayed(h: harness.AdapterTestHarness, delay_s: float):
+    dial_entered = asyncio.Event()
+
+    async def delayed_connect(uri: str, **kwargs):
+        dial_entered.set()
+        await h.clock.sleep(delay_s)
+        return await h.ces_connect(uri, **kwargs)
+
+    gws = await h.start_v2(connect=delayed_connect)
+    accepted_at = h.clock.now()
+    h.genesys.push(harness.open_frame())
+    await h.wait_until(dial_entered.is_set)
+    await h.wait_until(lambda: h.clock.pending_timers >= 2)
+    await h.clock.advance(delay_s)
+    await h.wait_until(lambda: len(h.genesys.messages("opened")) == 1)
+    return gws, h.ces_server.connections[0], accepted_at
+
+
+async def _run_duration_limit(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    monkeypatch.setattr(ces_websocket, "SETUP_ATTEMPT_TIMEOUT_S", 3.0)
+    allow_audio = asyncio.Event()
+    audio_done = asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        orig_send = h.genesys.send
+
+        async def gated_send(data):
+            if isinstance(data, bytes):
+                await allow_audio.wait()
+            await orig_send(data)
+            if h.genesys.audio_bytes() >= 4800:
+                audio_done.set()
+
+        h.genesys.send = gated_send
+        gws, ces, accepted_at = await _open_call_delayed(h, 2.0)
+        open_delay_s = round(h.clock.now() - accepted_at, 1)
+        seen_at_open = len(ces.received)
+        await h.clock.advance(3537.9)
+        state_before = gws.call.state.value
+        disc_before = len(h.genesys.messages("disconnect"))
+        await ces.send_audio(4800)
+        await h.wait_until(
+            lambda: any(e.log_type == "ces_recv_audio" for e in h.logs.events)
+        )
+        await h.clock.advance(0.1)
+        await h.wait_until(
+            lambda: gws.call.state is call_session.CallState.ENDING
+        )
+        fired_at = round(h.clock.now() - accepted_at, 1)
+        audio_at_ending = h.genesys.audio_bytes()
+        disc_at_ending = len(h.genesys.messages("disconnect"))
+        allow_audio.set()
+        await asyncio.wait_for(audio_done.wait(), 2.0)
+        await h.clock.advance(1.5)
+        await asyncio.wait_for(
+            ces.wait_for(lambda m: "clientHalfClose" in m), 2.0
+        )
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        await h.wait_until(lambda: h.clock.pending_timers >= 2)
+        await h.clock.advance(5.0)
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        disc_idx = next(
+            i
+            for i, msg in enumerate(h.genesys.sent)
+            if isinstance(msg, str) and '"disconnect"' in msg
+        )
+        audio_before_disc = sum(
+            len(msg)
+            for msg in h.genesys.sent[:disc_idx]
+            if isinstance(msg, bytes)
+        )
+        post_open = ces.received[seen_at_open:]
+        events = [m for m in post_open if "event" in m.get("realtimeInput", {})]
+        half_close = any("clientHalfClose" in m for m in post_open)
+        return (
+            {
+                **h.call_outcome(),
+                "open_delay_s": open_delay_s,
+                "fired_at": fired_at,
+                "state_before": state_before,
+                "disc_before": disc_before,
+                "disc_at_ending": disc_at_ending,
+                "audio_pending_at_ending": audio_at_ending < 4800,
+                "audio_before_disc": audio_before_disc,
+                "agent_events": len(events),
+                "half_close": half_close,
+                "ces_closed": ces.closed.is_set(),
+            },
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_duration_limit_fires_at_3540s_with_sys_error_no_warning(
+    monkeypatch,
+):
+    """Call stays ACTIVE at 3539.9 s, drains audio, and ends at 3540.0 s."""
+    out, logs = await _run_duration_limit(monkeypatch)
+    logs.verify_events(["call_end"])
+    se = base.SYS_ERROR_CALL_DURATION_LIMIT
+    want = dict(
+        open_delay_s=2.0,
+        fired_at=3540.0,
+        state_before="active",
+        disc_before=0,
+        disc_at_ending=0,
+        audio_pending_at_ending=True,
+        audio_before_disc=4800,
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"SYS_ERROR": se},
+        end_cause="duration_limit",
+        end_code=None,
+        end_sys_error=se,
+        agent_events=0,
+        half_close=True,
+        ces_closed=True,
+    )
     harness.verify_contract_terms(out, expected=want, logs=logs)
