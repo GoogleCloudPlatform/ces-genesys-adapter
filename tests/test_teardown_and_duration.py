@@ -139,7 +139,9 @@ async def _run_hangup_half_close_drain():
         timers_confirmed = h.clock.pending_timers
         h.genesys.push(harness.close_frame())
         await ces.wait_for(lambda m: "clientHalfClose" in m)
-        await h.wait_until(lambda: h.clock.pending_timers > timers_confirmed)
+        await h.wait_until(
+            lambda: h.clock.pending_timers >= timers_confirmed + 2
+        )
         await h.clock.advance(4.9)
         open_at_49 = not ces.closed.is_set()
         await h.clock.advance(0.1)

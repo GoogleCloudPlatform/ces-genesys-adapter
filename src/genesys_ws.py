@@ -21,6 +21,7 @@ call itself is delegated to `call_session.CallSession`.
 
 import asyncio
 from collections.abc import Callable, Coroutine, Mapping
+import contextlib
 import dataclasses
 import json
 import logging
@@ -40,6 +41,8 @@ from src.backends import base
 logger = logging.getLogger(__name__)
 
 PROBE_CONVERSATION_ID = "00000000-0000-0000-0000-000000000000"
+TIMED_CLOSE_NORMAL_S = 5.0
+TIMED_CLOSE_PROBE_S = 10.0
 _EXPECTED_CLOSE_CODES = (1000, 1001, 1005)
 _ABNORMAL_CLOSE_CODE = 1006
 _MAX_ERROR_KEYS = 64
@@ -188,6 +191,7 @@ class GenesysWS:
         self._open_received = False
         self._probe_end_emitted = False
         self._setup_task: asyncio.Task[None] | None = None
+        self._timed_close_task: asyncio.Task[None] | None = None
         self._probe_started_at: float | None = None
         self._probe_opened_at: float | None = None
 
@@ -316,7 +320,15 @@ class GenesysWS:
                 self._teardown_v2_drop()
             )
 
+    def _cancel_timed_close(self) -> None:
+        """Cancels any pending post-close timed WebSocket close task."""
+        task = self._timed_close_task
+        self._timed_close_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
     def _on_connection_finished(self) -> None:
+        self._cancel_timed_close()
         logger.info(
             "Genesys connection loop finished. Cleaning up CES connection.",
             extra=self._log_extra("genesys_connection_cleanup"),
@@ -355,6 +367,22 @@ class GenesysWS:
             await self.send_disconnect("error", "Invalid JSON received")
             return None
 
+    def _accept_inbound_frame(
+        self, message_type: Any, data: Mapping[str, Any]
+    ) -> bool:
+        """Validates session id binding in v2 mode and updates seq state."""
+        msg_id = data.get("id")
+        if (
+            self._is_v2_mode()
+            and self.client_session_id is not None
+            and msg_id != self.client_session_id
+        ):
+            self._handle_post_disconnect_text(message_type)
+            return False
+        self.last_client_sequence_number = data.get("seq")
+        self.client_session_id = msg_id
+        return True
+
     async def handle_text_message(self, message: str) -> None:
         """Handles one AudioHook text message."""
         data = await self._parse_text_json(message)
@@ -367,8 +395,8 @@ class GenesysWS:
                 "genesys_recv_parsed", {"message_type": message_type}
             ),
         )
-        self.last_client_sequence_number = data.get("seq")
-        self.client_session_id = data.get("id")
+        if not self._accept_inbound_frame(message_type, data):
+            return
         await self._dispatch(message_type, data, len(message.encode("utf-8")))
 
     async def _on_ping(self, data: Mapping[str, Any]) -> None:
@@ -430,6 +458,23 @@ class GenesysWS:
         )
         logger.warning("Ignored unexpected Genesys text message", extra=extra)
 
+    async def _run_timed_close(self, delay_s: float) -> None:
+        """Waits `delay_s` on injected clock then closes socket with 1000."""
+        await self._clock.sleep(delay_s)
+        with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+            await self.websocket.close(1000, "")
+
+    def _schedule_timed_close(self, delay_s: float) -> None:
+        """Schedules post-close 1000 WebSocket close outside `call_end.code`."""
+        if (
+            self._timed_close_task is not None
+            and not self._timed_close_task.done()
+        ):
+            return
+        self._timed_close_task = asyncio.create_task(
+            self._run_timed_close(delay_s)
+        )
+
     async def _dispatch_known(
         self, message_type: str, data: Mapping[str, Any], raw_bytes: int
     ) -> bool:
@@ -460,6 +505,14 @@ class GenesysWS:
     async def _dispatch(
         self, message_type: str, data: dict[str, Any], raw_bytes: int
     ) -> None:
+        if (
+            self._is_v2_mode()
+            and self.disconnect_initiated
+            and not self.is_probe
+            and message_type != "close"
+        ):
+            self._handle_post_disconnect_text(message_type)
+            return
         if await self._dispatch_known(message_type, data, raw_bytes):
             return
         logger.info(
@@ -692,6 +745,8 @@ class GenesysWS:
         self._probe_opened_at = self._clock.now()
         if self._open_calls is not None:
             self._open_calls.unregister(self)
+        if self._is_v2_mode():
+            self._schedule_timed_close(TIMED_CLOSE_PROBE_S)
 
     async def _run_legacy_open(
         self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
@@ -726,6 +781,8 @@ class GenesysWS:
             ),
         )
         await self.send_message(closed_message)
+        if self._is_v2_mode() and not self.is_probe:
+            self._schedule_timed_close(TIMED_CLOSE_NORMAL_S)
 
     async def _send_opened_frame(
         self, selected_media: Mapping[str, Any]
@@ -890,7 +947,6 @@ class GenesysWS:
             )
             return
         self.disconnect_initiated = True
-        var_keys = sorted(output_variables) if output_variables else None
         logger.info(
             "Preparing to send disconnect",
             extra=self._log_extra(
@@ -898,7 +954,9 @@ class GenesysWS:
                 {
                     "reason": reason,
                     "info": info,
-                    "output_variables": var_keys,
+                    "output_variables": (
+                        sorted(output_variables) if output_variables else None
+                    ),
                 },
             ),
         )
@@ -915,6 +973,8 @@ class GenesysWS:
             ),
         )
         await self.send_message(msg)
+        if self._is_v2_mode():
+            self._schedule_timed_close(TIMED_CLOSE_NORMAL_S)
 
     def get_next_server_sequence_number(self) -> int:
         """Increments and returns the server sequence number."""
