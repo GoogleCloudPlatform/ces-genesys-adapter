@@ -17,6 +17,7 @@
 # pylint: disable=protected-access
 
 import asyncio
+import dataclasses
 import time
 from typing import Any
 
@@ -30,6 +31,7 @@ from websockets import protocol as ws_protocol
 from src import call_session
 from src import detached_tasks
 from src import genesys_ws
+from src import settings
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
@@ -717,5 +719,193 @@ async def test_unexpected_setup_exception_sends_fixed_disconnect_and_closes():
         unregisters=1,
         exc_type="TypeError",
         err_level="ERROR",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _fault_on_send(
+    h: harness.AdapterTestHarness,
+    needle: str,
+    *,
+    entered: asyncio.Event | None = None,
+    release: asyncio.Event | None = None,
+):
+    tripped = [False]
+
+    async def connect(uri: str, **kw):
+        ws = await h.ces_connect(uri, **kw)
+        orig_send = ws.send
+
+        async def send(data):
+            if not tripped[0] and isinstance(data, str) and needle in data:
+                tripped[0] = True
+                if entered is not None:
+                    entered.set()
+                if release is not None:
+                    await release.wait()
+                raise RuntimeError("RAW_SEND_CANARY")
+            return await orig_send(data)
+
+        ws.send = send
+        return ws
+
+    return connect
+
+
+async def _open_v2(h, *, connect=None, conv_id: str = "conv-1"):
+    gws = await h.start_v2(connect=connect)
+    await h.exchange(harness.open_frame(conv_id=conv_id), until="opened")
+    ces = h.ces_server.connections[0] if h.ces_server.connections else None
+    return gws, ces
+
+
+def _has_log(h, log_type: str):
+    return lambda: any(e.log_type == log_type for e in h.logs.events)
+
+
+def _frame(kind: str, params: dict[str, Any], *, seq: int = 2, cid: str = "g"):
+    return {
+        "version": "2",
+        "type": kind,
+        "seq": seq,
+        "id": cid,
+        "parameters": params,
+    }
+
+
+async def _run_dtmf_send_fault():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_v2(h, connect=_fault_on_send(h, '"dtmf"'))
+        h.genesys.push(_frame("dtmf", {"digit": "5"}))
+        await h.wait_until(lambda: bool(h.genesys.messages("data")))
+        h.genesys.push(b"\x7f" * 160)
+        await ces.wait_for(lambda m: "audio" in m.get("realtimeInput", {}))
+        rep = h.genesys.messages("data")[0]["payload"]["payload"]
+        has_audio = any(
+            "audio" in m.get("realtimeInput", {}) for m in ces.received
+        )
+        return (
+            dict(state=gws.call.state.value, rep=rep, audio_received=has_audio),
+            h.logs,
+        )
+
+
+async def _run_audio_send_fault():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h, connect=_fault_on_send(h, '"audio"'))
+        h.genesys.push(b"\x7f" * 160)
+        await h.wait_until(_has_log(h, "call_end"))
+        return {**h.call_outcome(), "aborted": h.ces_aborts >= 1}, h.logs
+
+
+async def _run_dtmf_fault_after_end_started():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        connect = _fault_on_send(h, '"dtmf"', entered=entered, release=release)
+        gws, ces = await _open_v2(h, connect=connect)
+        dtmf_task = asyncio.create_task(gws.call.send_dtmf("5"))
+        await asyncio.wait_for(entered.wait(), 2.0)
+        await ces.send_audio(8000)
+        await ces.send({"endSession": {}})
+        await h.wait_until(
+            lambda: gws.call.state is call_session.CallState.ENDING
+        )
+        release.set()
+        await asyncio.wait_for(dtmf_task, 2.0)
+        await h.exchange(harness.close_frame(), until="closed")
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.wait_until(_has_log(h, "call_end"))
+        out = {
+            **h.call_outcome(),
+            "error_reports": len(h.genesys.messages("data")),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_failed_ces_dtmf_sends_fixed_error_report_and_call_continues():
+    """Non-close DTMF send failure emits fixed errorReport and stays ACTIVE."""
+    out, logs = await _run_dtmf_send_fault()
+    rep = {"errorType": "DTMF_FAILURE", "errorMessage": base.INFO_DTMF_FAILED}
+    want = dict(state="active", rep=rep, audio_received=True)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_non_close_send_audio_error_ends_call_via_backend_error():
+    """Non-close audio send failure ends call fatally and aborts backend."""
+    out, logs = await _run_audio_send_fault()
+    logs.verify_events(["call_end"])
+    want = dict(
+        disc_reason="error",
+        disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        disc_vars=None,
+        end_cause="backend_error",
+        end_code=None,
+        end_sys_error=None,
+        readiness_events=1,
+        readiness_errors=0,
+        aborted=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_failed_dtmf_after_disconnect_initiated_sends_no_error_report():
+    """DTMF send failure after an end started sends zero errorReport frames."""
+    out, logs = await _run_dtmf_fault_after_end_started()
+    logs.verify_events(["call_end"])
+    want = dict(closed=1, end_cause="agent_end", error_reports=0)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_inbound_error_frame(monkeypatch, *, unredacted: bool):
+    if unredacted:
+        cfg = dataclasses.replace(settings.settings, log_unredacted_data=True)
+        monkeypatch.setattr(settings, "settings", cfg)
+    raw = (
+        '{"version":"2","type":"error","seq":2,"id":"g",'
+        '"parameters":{"code":400,"message":"ERR_CANARY_é"}}'
+    )
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h)
+        h.genesys.push(raw)
+        await h.wait_until(_has_log(h, "genesys_recv_error"))
+        rec = next(
+            e.record
+            for e in h.logs.events
+            if e.log_type == "genesys_recv_error"
+        )
+        warns = sum(1 for e in h.logs.events if e.level == "WARNING")
+        return (
+            dict(
+                code=rec.get("code"),
+                raw_bytes=rec.get("bytes"),
+                expected_bytes=len(raw.encode("utf-8")),
+                has_msg="ERR_CANARY" in str(rec),
+                warnings=warns,
+            ),
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unredacted", "has_msg"), [(False, False), (True, True)]
+)
+async def test_inbound_genesys_error_frame_logs_warning_with_code(
+    monkeypatch, unredacted, has_msg
+):
+    """Inbound error frame logs genesys_recv_error WARNING, redacts msg."""
+    out, logs = await _run_inbound_error_frame(
+        monkeypatch, unredacted=unredacted
+    )
+    logs.verify_events(["genesys_recv_error"])
+    want = dict(
+        code=400,
+        raw_bytes=out["expected_bytes"],
+        has_msg=has_msg,
+        warnings=1,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)

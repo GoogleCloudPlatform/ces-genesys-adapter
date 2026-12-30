@@ -595,3 +595,64 @@ async def test_agent_end_stalled_audio_hits_25s_cap_not_249s(monkeypatch):
         ces_closed=True,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _unexpected_open_outcome(h: harness.AdapterTestHarness) -> dict[str, Any]:
+    rec = next(
+        e.record
+        for e in h.logs.events
+        if e.log_type == "genesys_unexpected_message"
+    )
+    return {
+        "connect_calls": h.connect_calls,
+        "msg_type": rec.get("message_type"),
+        "state": rec.get("state"),
+        "warnings": sum(1 for e in h.logs.events if e.level == "WARNING"),
+    }
+
+
+async def _run_dup_open_during_opening():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame(seq=1))
+        await h.wait_until(h.config_stalled.is_set)
+        h.genesys.push(harness.open_frame(seq=2))
+        await h.wait_until(
+            lambda: any(
+                e.log_type == "genesys_unexpected_message"
+                for e in h.logs.events
+            )
+        )
+        return _unexpected_open_outcome(h), h.logs
+
+
+async def _run_dup_open_during_active():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_call(h)
+        h.genesys.push(harness.open_frame(seq=2))
+        await h.wait_until(
+            lambda: any(
+                e.log_type == "genesys_unexpected_message"
+                for e in h.logs.events
+            )
+        )
+        return _unexpected_open_outcome(h), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "state"),
+    [
+        (_run_dup_open_during_opening, "opening"),
+        (_run_dup_open_during_active, "active"),
+    ],
+)
+async def test_duplicate_open_during_opening_and_active_ignored_with_warning(
+    runner, state
+):
+    """Duplicate open in OPENING or ACTIVE logs warning with no extra open."""
+    out, logs = await runner()
+    logs.verify_events(["genesys_unexpected_message"])
+    want = dict(connect_calls=1, msg_type="open", state=state, warnings=1)
+    harness.verify_contract_terms(out, expected=want, logs=logs)

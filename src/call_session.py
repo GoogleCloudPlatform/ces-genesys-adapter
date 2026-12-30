@@ -989,11 +989,16 @@ class CallSession:
             )
 
     async def send_audio(self, chunk: bytes) -> None:
-        """Forwards caller audio, buffering it during a rollover.
+        """Forwards caller audio in ACTIVE, drops in terminal states.
 
-        Args:
-          chunk: PCMU audio at 8 kHz.
+        Contract: inputs `chunk` (PCMU 8 kHz bytes); outputs None; state
+        unchanged (or ENDING -> CLOSED on non-close `BackendSendError`);
+        effects forwards audio in ACTIVE and drops in OPENING/ENDING/
+        HANGING_UP/CLOSED; idempotent on drop; errors none.
         """
+        if self._is_v2():
+            await self._send_audio_v2(chunk)
+            return
         if self._reconnecting:
             self._inbound.put_nowait(chunk)
             return
@@ -1004,12 +1009,26 @@ class CallSession:
                 "error", info=f"CES Send Audio Error: {err}"
             )
 
-    async def send_dtmf(self, digit: str) -> None:
-        """Forwards a DTMF digit; failures become Genesys error reports.
+    async def _send_audio_v2(self, chunk: bytes) -> None:
+        """Routes caller audio by `CallState` and handles fatal send errors."""
+        if self._state is not CallState.ACTIVE:
+            return
+        try:
+            await self._backend.send_audio(chunk)
+        except base.BackendSendError:
+            await self._fail_mid_call(_unexpected_stream_end_error(None))
 
-        Args:
-          digit: The digit, as received from Genesys.
+    async def send_dtmf(self, digit: str) -> None:
+        """Forwards DTMF in ACTIVE; send failures emit `errorReport`.
+
+        Contract: inputs `digit`; outputs None; state unchanged; effects
+        forwards DTMF in ACTIVE and emits fixed `errorReport` on
+        `BackendSendError` unless an end is pending, dropping in
+        OPENING/ENDING/HANGING_UP/CLOSED; errors none.
         """
+        if self._is_v2():
+            await self._send_dtmf_v2(digit)
+            return
         try:
             await self._backend.send_dtmf(digit)
         except base.BackendSendError as err:
@@ -1019,6 +1038,26 @@ class CallSession:
                 source="CESWS.send_dtmf",
                 details=err.details,
             )
+
+    async def _send_dtmf_v2(self, digit: str) -> None:
+        """Routes caller DTMF by `CallState`; send failure keeps call open."""
+        if self._state is not CallState.ACTIVE:
+            return
+        try:
+            await self._backend.send_dtmf(digit)
+        except base.BackendSendError as err:
+            await self._report_dtmf_error_if_live(err)
+
+    async def _report_dtmf_error_if_live(
+        self, err: base.BackendSendError
+    ) -> None:
+        """Reports a DTMF send failure to Genesys unless an end is pending."""
+        if self._is_end_pending():
+            return
+        await self._genesys.send_error_report(
+            error_type=err.error_type,
+            error_message=err.caller_message,
+        )
 
     async def _listen(self) -> None:
         """Reads backend events until the stream ends, then finalizes."""
