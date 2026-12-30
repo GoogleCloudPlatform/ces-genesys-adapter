@@ -16,6 +16,7 @@
 
 # pylint: disable=protected-access
 
+import asyncio
 import dataclasses
 import json
 
@@ -232,3 +233,173 @@ def test_malformed_frames_log_unhandled_without_raising(ces_logs, bad):
     """Malformed non-object frames and invalid base64 audio never raise."""
     assert not _translate(bad)
     ces_logs.verify_events(["ces_recv_unhandled"])
+
+
+async def _run_agent_dtmf_call(monkeypatch):
+    cfg = dataclasses.replace(redaction.settings, log_unredacted_data=True)
+    monkeypatch.setattr(redaction, "settings", cfg)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces = h.ces_server.connections[0]
+        await ces.send({"sessionOutput": {"payload": {"dtmf": "*7#"}}})
+        await h.wait_until(
+            lambda: any(
+                e.log_type == "ces_recv_agent_dtmf" for e in h.logs.events
+            )
+        )
+        counts = [
+            e.record.get("digit_count")
+            for e in h.logs.events
+            if e.log_type == "ces_recv_agent_dtmf"
+        ]
+        return (
+            dict(
+                digit_counts=counts,
+                dtmf_sent=len(h.genesys.messages("dtmf")),
+            ),
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_agent_dtmf_ignored_and_logged_as_digit_count_only(monkeypatch):
+    """Agent DTMF sends zero Genesys frames and logs digit_count only."""
+    actual, logs = await _run_agent_dtmf_call(monkeypatch)
+    logs.verify_events(["ces_recv_agent_dtmf"])
+    harness.verify_contract_terms(
+        actual, expected=dict(digit_counts=[3], dtmf_sent=0), logs=logs
+    )
+    harness.verify_log_absent(logs, text="*7#")
+
+
+async def _run_agent_end_frame(frame: dict[str, object]):
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces = h.ces_server.connections[0]
+        await ces.send(frame)
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        end_rec = next(
+            e.record for e in h.logs.events if e.log_type == "call_end"
+        )
+        truncs = [
+            e.record
+            for e in h.logs.events
+            if e.log_type == "output_variables_truncated"
+        ]
+        t_rec = truncs[0] if truncs else {}
+        d_keys = t_rec.get("dropped_keys", [])
+        return {
+            **h.call_outcome(),
+            "end_kind": end_rec.get("end_kind"),
+            "trunc_count": t_rec.get("dropped_count"),
+            "trunc_len": len(d_keys),
+            "trunc_max_key": max((len(k) for k in d_keys), default=0),
+            "keys_truncated": t_rec.get("keys_truncated"),
+        }, h.logs
+
+
+def _many_oversize_vars() -> dict[str, str]:
+    raw = _exact_payload_for_bytes(base.MAX_OUTPUT_VARIABLES_BYTES + 1)
+    raw["k" * 150] = "v"
+    for idx in range(68):
+        raw[f"tail_{idx:02d}"] = "v"
+    return raw
+
+
+def _single_long_dropped_key_vars() -> dict[str, str]:
+    raw = _exact_payload_for_bytes(base.MAX_OUTPUT_VARIABLES_BYTES)
+    raw["k" * 150] = "v"
+    return raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("builder", "trunc_count", "trunc_len"),
+    [
+        (_many_oversize_vars, 70, 64),
+        (_single_long_dropped_key_vars, 1, 1),
+    ],
+)
+async def test_agent_end_past_32kib_logs_truncated_with_key_bounds(
+    builder, trunc_count, trunc_len
+):
+    """Agent end past 32 KiB logs one warning capping keys at 64 x 128."""
+    frame = {"endSession": {"metadata": {"params": builder()}}}
+    actual, logs = await _run_agent_end_frame(frame)
+    logs.verify_events(["output_variables_truncated", "call_end"])
+    want = dict(
+        disc_reason="completed",
+        disc_info=None,
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        end_kind="end",
+        warnings=1,
+        trunc_count=trunc_count,
+        trunc_len=trunc_len,
+        trunc_max_key=128,
+        keys_truncated=True,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {"endSession": {"metadata": {"params": {"ok": "1"}}}},
+        {
+            "sessionOutput": {
+                "endSession": {"metadata": {"params": {"ok": "1"}}}
+            }
+        },
+    ],
+)
+async def test_nested_session_output_endsession_ends_call_like_top_level(frame):
+    """Top-level and nested sessionOutput.endSession both end call cleanly."""
+    actual, logs = await _run_agent_end_frame(frame)
+    logs.verify_events(["ces_recv_endsession", "call_end"])
+    want = dict(
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"ok": "1"},
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        end_kind="end",
+        warnings=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected_kind"),
+    [
+        ({"liveAgentHandoff": {}}, "handoff"),
+        ({"LIVE_AGENT_HANDOFF": {"q": "sales"}}, "handoff"),
+        ({"telephonyTransferCall": {"phone": "+1555"}}, "transfer"),
+        ({"PHONE_GATEWAY_TRANSFER": {"sip": "sip:a@b"}}, "transfer"),
+        ({"plain": "yes"}, "end"),
+    ],
+)
+async def test_ces_end_kind_maps_handoff_transfer_and_plain_end(
+    params, expected_kind
+):
+    """Maps handoff, transfer, and plain endSession params to call_end."""
+    actual, logs = await _run_agent_end_frame(
+        {"endSession": {"metadata": {"params": params}}}
+    )
+    logs.verify_events(["call_end"])
+    want = dict(
+        end_cause="agent_end",
+        end_code=None,
+        end_sys_error=None,
+        end_kind=expected_kind,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=logs)
