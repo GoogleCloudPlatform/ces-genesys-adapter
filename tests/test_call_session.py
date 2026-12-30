@@ -16,42 +16,77 @@
 
 # pylint: disable=protected-access
 
+import asyncio
+import contextlib
 import types
 
 import pytest
 
 from src import call_session
+from src import detached_tasks
 from src import genesys_ws
+from src import health
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
 from tests.fakes import clock as fake_clock
 from tests.fakes import genesys_peer
 from tests.fakes import harness
+from tests.fakes import telemetry
 
 _S = call_session.CallState
+_CANARY = "canary-dependency-secret"
 
 
-def _make_session(
-    *, setup_path: tuple[call_session.CallState, ...] = ()
-) -> call_session.CallSession:
-    clk = fake_clock.FakeClock()
+@pytest.fixture(name="log_capture")
+def _log_capture_fixture():
+    prev = health.health_checker
+    health.health_checker = health.HealthChecker()
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        yield cap
+    finally:
+        cap.detach()
+        health.health_checker = prev
+
+
+def _build_session(
+    *,
+    setup_path: tuple[call_session.CallState, ...] = (),
+    initial_s: float = 0.0,
+    on_unregister=None,
+    genesys_closed: bool = False,
+):
+    clk = fake_clock.FakeClock(initial_s=initial_s)
     bdeps = ces_websocket.CesBackendDeps(
         connect=ces_server.RefusingCesConnect(),
         auth_client=ces_server.FakeCesAuthClient(),
         clock=clk,
     )
+    tracker = detached_tasks.DetachedTaskTracker(clock=clk)
     deps = call_session.CallDeps(
         backend_factory=lambda le: ces_websocket.CesWebSocketBackend(
             le, deps=bdeps
         ),
+        detached_tasks=tracker,
+        unregister_open_call=on_unregister,
         clock=clk,
     )
-    link = genesys_ws.GenesysWS(genesys_peer.FakeGenesysSocket(), "sess-1")
+    sock = genesys_peer.FakeGenesysSocket()
+    link = genesys_ws.GenesysWS(sock, "sess-1")
+    link.client_session_id = "genesys-1"
     session = call_session.CallSession(link, "sess-1", deps=deps)
     for step in setup_path:
         assert session.transition_state(step)
-    return session
+    if genesys_closed:
+        session._teardown.genesys_closed.set()
+    return session, link, sock, clk
+
+
+def _make_session(
+    *, setup_path: tuple[call_session.CallState, ...] = ()
+) -> call_session.CallSession:
+    return _build_session(setup_path=setup_path)[0]
 
 
 _ILLEGAL_MOVES = [
@@ -165,3 +200,225 @@ def test_ces_session_id_prefers_backend_ces_session_id_attribute():
         },
         expected={"ces_id": "ces-explicit", "agent_id": "agent-1"},
     )
+
+
+async def _run_concurrent_fatal(cap: telemetry.LogCapture) -> dict[str, object]:
+    unreg = []
+    session, _, sock, clk = _build_session(
+        setup_path=(_S.ACTIVE,),
+        initial_s=10.0,
+        on_unregister=lambda: unreg.append(1),
+    )
+    session._timing.open_started_at = 10.0
+    session._timing.opened_at = 10.2
+    session._timing.last_agent_activity_at = 11.0
+    await clk.advance(2.5)
+    e1 = base.BackendError(code="1011", is_availability_error=True)
+    e2 = base.BackendError(code="1008", is_availability_error=False)
+    await asyncio.wait_for(
+        asyncio.gather(session._fail_mid_call(e1), session._fail_mid_call(e2)),
+        timeout=1.0,
+    )
+    ends = [e.record for e in cap.events if e.log_type == "call_end"]
+    rec = ends[0] if ends else {}
+    evs = health.health_checker.ces_metrics.events
+    return dict(
+        state=session.state,
+        unreg=len(unreg),
+        disconnects=len(sock.messages("disconnect")),
+        call_ends=len(ends),
+        cause=rec.get("cause"),
+        code=rec.get("code"),
+        duration_ms=rec.get("duration_ms"),
+        setup_ms=rec.get("setup_ms"),
+        agent_idle_ms=rec.get("agent_idle_ms"),
+        readiness_events=len(evs),
+        readiness_errors=sum(1 for _, err, _ in evs if err),
+        violations=len(sock.violations),
+    )
+
+
+async def _run_fatal_disconnect(
+    cap: telemetry.LogCapture, *, sys_error: str | None
+) -> dict[str, object]:
+    session, _, sock, _ = _build_session(setup_path=(_S.ACTIVE,))
+    err = base.BackendError(
+        message=_CANARY,
+        code="1011" if sys_error else "1008",
+        sys_error=sys_error,
+        caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        outcome=base.Outcome.FATAL,
+    )
+    await asyncio.wait_for(session._fail_mid_call(err), timeout=1.0)
+    frames = sock.messages("disconnect")
+    params = frames[0]["parameters"] if frames else {}
+    ends = [e.record for e in cap.events if e.log_type == "call_end"]
+    return dict(
+        reason=params.get("reason"),
+        info=params.get("info"),
+        out_vars=params.get("outputVariables"),
+        canary=_CANARY in str(frames),
+        call_ends=len(ends),
+        cause=ends[0].get("cause") if ends else None,
+        sys_error=ends[0].get("sys_error") if ends else None,
+    )
+
+
+@contextlib.asynccontextmanager
+async def _pacer_failure_in_unwind(
+    cap: telemetry.LogCapture, out: dict[str, object]
+):
+    unreg = []
+    session, _, sock, clk = _build_session(
+        setup_path=(_S.ACTIVE,), on_unregister=lambda: unreg.append(1)
+    )
+    transport = ces_server.FakeCesTransport()
+    session._backend._active = ces_websocket._SocketSlot(
+        socket=transport, role=ces_websocket._SocketRole.FIRST, confirmed=True
+    )
+    in_unwind = asyncio.Event()
+    release_unwind = asyncio.Event()
+
+    async def slow_listener() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            in_unwind.set()
+            await asyncio.wait_for(release_unwind.wait(), timeout=1.0)
+            raise
+
+    listen_task = asyncio.create_task(slow_listener())
+    session._listen_task = listen_task
+    await clk.sleep(0)
+    pacer_task = asyncio.create_task(session._on_pacer_error("pacer-err"))
+    session._pacer._task = pacer_task
+    try:
+        await asyncio.wait_for(in_unwind.wait(), timeout=1.0)
+        yield types.SimpleNamespace(
+            session=session, pacer=pacer_task, release=release_unwind
+        )
+        ends = [e.record for e in cap.events if e.log_type == "call_end"]
+        out.update(
+            state=session.state,
+            pacer_cancelled=pacer_task.cancelled(),
+            call_ends=len(ends),
+            cause=ends[0].get("cause") if ends else None,
+            unreg=len(unreg),
+            aborted=transport.transport.aborted,
+            violations=len(sock.violations),
+        )
+    finally:
+        release_unwind.set()
+        for task in (listen_task, pacer_task):
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(task, timeout=1.0)
+
+
+def _pacer_fail_want(*, pacer_cancelled: bool) -> dict[str, object]:
+    return dict(
+        state=_S.CLOSED,
+        pacer_cancelled=pacer_cancelled,
+        call_ends=1,
+        cause="backend_error",
+        unreg=1,
+        aborted=True,
+        violations=0,
+    )
+
+
+async def _run_pacer_fail_stop_audio(
+    cap: telemetry.LogCapture,
+) -> dict[str, object]:
+    out: dict[str, object] = {}
+    async with _pacer_failure_in_unwind(cap, out) as ctx:
+        await asyncio.wait_for(ctx.session.stop_audio(), timeout=1.0)
+        ctx.release.set()
+        await asyncio.wait_for(ctx.pacer, timeout=1.0)
+    return out
+
+
+async def _run_pacer_fail_task_cancel(
+    cap: telemetry.LogCapture,
+) -> dict[str, object]:
+    out: dict[str, object] = {}
+    async with _pacer_failure_in_unwind(cap, out) as ctx:
+        ctx.pacer.cancel()
+        ctx.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(ctx.pacer, timeout=1.0)
+    return out
+
+
+@pytest.mark.asyncio
+async def test_concurrent_fatal_failures_emit_one_call_end_and_one_disconnect(
+    log_capture,
+):
+    """Concurrent fatal failures claim ENDING once and emit one call_end."""
+    actual = await _run_concurrent_fatal(log_capture)
+    log_capture.verify_events(["call_end"])
+    want = dict(
+        state=_S.CLOSED,
+        unreg=1,
+        disconnects=1,
+        call_ends=1,
+        cause="backend_error",
+        code="1011",
+        duration_ms=2500,
+        setup_ms=200,
+        agent_idle_ms=1500,
+        readiness_events=1,
+        readiness_errors=1,
+        violations=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sys_error,reason,info,out_vars",
+    [
+        (None, "error", base.INFO_SESSION_ENDED_UNEXPECTEDLY, None),
+        (
+            base.SYS_ERROR_RESOURCE_EXHAUSTED,
+            "completed",
+            None,
+            {"SYS_ERROR": base.SYS_ERROR_RESOURCE_EXHAUSTED},
+        ),
+    ],
+)
+async def test_fatal_failure_disconnect_uses_fixed_info_or_sys_error(
+    log_capture, sys_error, reason, info, out_vars
+):
+    """Failure disconnect carries fixed info or SYS_ERROR, never error text."""
+    actual = await _run_fatal_disconnect(log_capture, sys_error=sys_error)
+    log_capture.verify_events(["call_end"])
+    want = dict(
+        reason=reason,
+        info=info,
+        out_vars=out_vars,
+        canary=False,
+        call_ends=1,
+        cause="backend_error",
+        sys_error=sys_error,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+    harness.verify_log_absent(log_capture, text=_CANARY)
+
+
+@pytest.mark.asyncio
+async def test_mid_call_failure_survives_concurrent_stop_audio(log_capture):
+    """Concurrent stop_audio during failure teardown still finalizes call."""
+    actual = await _run_pacer_fail_stop_audio(log_capture)
+    log_capture.verify_events(["call_end"])
+    want = _pacer_fail_want(pacer_cancelled=False)
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+async def test_mid_call_failure_survives_task_cancellation(log_capture):
+    """Direct task cancel during failure teardown still finalizes call."""
+    actual = await _run_pacer_fail_task_cancel(log_capture)
+    log_capture.verify_events(["call_end"])
+    want = _pacer_fail_want(pacer_cancelled=True)
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)

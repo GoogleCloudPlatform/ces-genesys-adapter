@@ -30,6 +30,7 @@ import random
 from typing import Any, Protocol
 
 from src import audio as audio_lib
+from src import detached_tasks as detached_tasks_lib
 from src import health
 from src import pacer
 from src import redaction
@@ -78,6 +79,29 @@ def _full_jitter(cap_s: float) -> float:
     return random.uniform(0.0, max(0.0, cap_s))
 
 
+def _elapsed_ms(start: float, end: float) -> int:
+    """Returns non-negative rounded elapsed milliseconds between timestamps."""
+    return max(0, round((end - start) * 1000))
+
+
+def _optional_elapsed_ms(start: float | None, end: float | None) -> int | None:
+    """Returns elapsed milliseconds when both bounds exist, else None."""
+    if start is None or end is None:
+        return None
+    return _elapsed_ms(start, end)
+
+
+def _unexpected_stream_end_error(code: str | None) -> base.BackendError:
+    """Builds the fatal mid-call error for an unexpected stream or send end."""
+    return base.BackendError(
+        code=code,
+        sys_error=None,
+        is_availability_error=False,
+        caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        outcome=base.Outcome.FATAL,
+    )
+
+
 class CallState(enum.Enum):
     """Per-call lifecycle state machine.
 
@@ -116,6 +140,9 @@ _ALLOWED_STATE_TRANSITIONS: Mapping[CallState, frozenset[CallState]] = {
     CallState.HANGING_UP: frozenset({CallState.CLOSED}),
     CallState.CLOSED: frozenset(),
 }
+_TERMINAL_OR_ENDING_STATES = frozenset(
+    {CallState.ENDING, CallState.HANGING_UP, CallState.CLOSED}
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,6 +240,32 @@ class _CallTiming:
     turn_first_audio_at: float | None = None
 
 
+@dataclasses.dataclass
+class _TeardownState:
+    """Task handles and atomic idempotency guards for call teardown.
+
+    Invariant:
+      `call_end_emitted` and `shutdown_started` flip False -> True at most
+      once; `ending_cause` records which journey claimed `ENDING`;
+      `ending_drain_done` latches True once draining finishes before
+      `disconnect`; `shutdown_preempted` is True only when instance shutdown
+      preempts a drainable `ENDING` call before `disconnect` begins.
+    """
+
+    setup_task: asyncio.Task[None] | None = None
+    drain_task: asyncio.Task[None] | None = None
+    duration_task: asyncio.Task[None] | None = None
+    genesys_closed: asyncio.Event = dataclasses.field(
+        default_factory=asyncio.Event
+    )
+    call_end_emitted: bool = False
+    end_kind: str | None = None
+    ending_cause: str | None = None
+    ending_drain_done: bool = False
+    shutdown_started: bool = False
+    shutdown_preempted: bool = False
+
+
 @dataclasses.dataclass(frozen=True)
 class CallDeps:
     """Injected runtime collaborators for `CallSession`.
@@ -225,7 +278,7 @@ class CallDeps:
     backend_factory: (
         Callable[[base.LogExtra], base.VirtualAgentBackend] | None
     ) = None
-    detached_tasks: Any = None
+    detached_tasks: detached_tasks_lib.DetachedTaskTracker | None = None
     unregister_open_call: Callable[[], None] | None = None
     clock: base.Clock = dataclasses.field(default_factory=base.SystemClock)
     jitter: Callable[[float], float] = _full_jitter
@@ -322,6 +375,7 @@ class CallSession:
         self._clock = resolved.clock
         self._jitter = resolved.jitter
         self._timing = _CallTiming(accepted_at=self._clock.now())
+        self._teardown = _TeardownState()
         self.genesys_conv_id: str | None = None
         self.session_id: str | None = None
         self.agent_id: str | None = None
@@ -390,6 +444,155 @@ class CallSession:
             return False
         self._state = target
         return True
+
+    def _claim_ending(self, cause: str) -> bool:
+        """Atomically claims `ENDING` ownership for `cause`."""
+        if not self.transition_state(CallState.ENDING):
+            return False
+        self._teardown.ending_cause = cause
+        return True
+
+    def _claim_opening_failure(self) -> bool:
+        """Atomically claims `OPENING -> CLOSED` for a setup failure."""
+        if self._state is not CallState.OPENING:
+            return False
+        return self.transition_state(CallState.CLOSED)
+
+    def _is_v2(self) -> bool:
+        """Returns True when v2 lifecycle and detached teardown are active."""
+        return self._v2_mode or self._detached_tasks is not None
+
+    def _is_end_pending(self) -> bool:
+        """Returns True when an end, hangup, or disconnect is in progress."""
+        return (
+            self._state in _TERMINAL_OR_ENDING_STATES
+            or self.endsession_received
+            or self._genesys.disconnect_initiated
+        )
+
+    async def _fail_mid_call(self, event: base.BackendError) -> None:
+        """Routes fatal mid-call backend error to teardown and single end."""
+        if not self._claim_ending("backend_error"):
+            return
+        record = CallEndRecord(
+            cause="backend_error", code=event.code, sys_error=event.sys_error
+        )
+        # The call closes and aborts even if this task is cancelled meanwhile.
+        try:
+            await self._stop_for_failure(event)
+        finally:
+            await self._finalize_aborted_call(record)
+
+    async def _stop_for_failure(self, event: base.BackendError) -> None:
+        """Samples readiness, stops audio, cancels tasks, and disconnects.
+
+        The pacer stops first: a concurrent `stop_audio()` is then a no-op and
+        can't cancel a pacer task that is running this teardown.
+        """
+        self._record_readiness_sample(
+            None, is_availability_error=event.is_availability_error
+        )
+        await self._pacer.stop()
+        await self._cancel_tasks_for_ending()
+        await self._disconnect_failure_if_open(
+            event.sys_error, event.caller_info
+        )
+
+    async def _disconnect_failure_if_open(
+        self, sys_error: str | None, caller_info: str
+    ) -> None:
+        """Sends failure `disconnect` unless caller closed or dropped."""
+        if not self._teardown.genesys_closed.is_set():
+            await self._send_failure_disconnect(sys_error, caller_info)
+
+    async def _finalize_aborted_call(self, record: CallEndRecord) -> None:
+        """Transitions to CLOSED, unregisters, emits `call_end`, and aborts."""
+        self._close_call(record)
+        await self._backend.abort()
+
+    async def _send_failure_disconnect(
+        self, sys_error: str | None, caller_info: str
+    ) -> None:
+        """Sends completed+`SYS_ERROR` or fixed-info error `disconnect`."""
+        try:
+            if sys_error:
+                await self._genesys.send_disconnect(
+                    "completed", output_variables={"SYS_ERROR": sys_error}
+                )
+            else:
+                await self._genesys.send_disconnect("error", info=caller_info)
+        except (OSError, RuntimeError, TimeoutError) as err:
+            logger.warning(
+                "Failed sending failure disconnect to Genesys",
+                extra=self.log_extra(
+                    "genesys_send_error", {"exc_type": type(err).__name__}
+                ),
+            )
+
+    def _close_call(self, record: CallEndRecord) -> None:
+        """Closes the call: unregisters it and emits `call_end` once."""
+        self.transition_state(CallState.CLOSED)
+        if self._unregister_open_call_fn is not None:
+            self._unregister_open_call_fn()
+        if self._teardown.call_end_emitted:
+            return
+        self._teardown.call_end_emitted = True
+        self._log_call_end(record, self._compute_call_end_metrics())
+
+    def _compute_call_end_metrics(self) -> _CallEndMetrics:
+        """Computes non-negative `duration_ms`, `setup_ms`, `agent_idle_ms`."""
+        now = self._clock.now()
+        started = self._timing.open_started_at
+        start_ref = started if started is not None else self._timing.accepted_at
+        return _CallEndMetrics(
+            duration_ms=_elapsed_ms(start_ref, now),
+            setup_ms=_optional_elapsed_ms(started, self._timing.opened_at),
+            agent_idle_ms=_optional_elapsed_ms(
+                self._timing.last_agent_activity_at, now
+            ),
+        )
+
+    def _log_call_end(
+        self, record: CallEndRecord, metrics: _CallEndMetrics
+    ) -> None:
+        """Formats and emits the structured `call_end` INFO log record."""
+        logger.info(
+            "Call ended",
+            extra=self.log_extra(
+                "call_end",
+                {
+                    "cause": record.cause,
+                    "code": record.code,
+                    "sys_error": record.sys_error,
+                    "duration_ms": metrics.duration_ms,
+                    "setup_ms": metrics.setup_ms,
+                    "agent_idle_ms": metrics.agent_idle_ms,
+                    "end_kind": record.end_kind,
+                },
+            ),
+        )
+
+    def _record_readiness_sample(
+        self, latency_ms: float | None, *, is_availability_error: bool
+    ) -> None:
+        """Records availability-only error or open latency sample."""
+        if latency_ms is not None:
+            health.health_checker.record_ces_event(
+                latency_ms, is_error=is_availability_error
+            )
+            return
+        if is_availability_error:
+            health.health_checker.record_ces_event(0.0, is_error=True)
+
+    async def _cancel_tasks_for_ending(self) -> None:
+        """Cancels duration timer, silence, and listener tasks."""
+        await _cancel_tasks(
+            (
+                self._teardown.duration_task,
+                self._silence_task,
+                self._listen_task,
+            )
+        )
 
     @property
     def pacer(self) -> pacer.OutboundPacer:
@@ -897,6 +1100,10 @@ class CallSession:
             )
 
     async def _on_pacer_error(self, info: str) -> None:
+        """Routes v2 pacer errors to fatal teardown; legacy sends raw info."""
+        if self._is_v2():
+            await self._fail_mid_call(_unexpected_stream_end_error(None))
+            return
         if not self._genesys.disconnect_initiated:
             await self._genesys.send_disconnect("error", info=info)
 
@@ -946,3 +1153,29 @@ async def _cancel_and_wait(task: asyncio.Task[None] | None) -> None:
         await task
     except asyncio.CancelledError:
         pass
+
+
+def _consume_discarded_task(task: asyncio.Task[Any]) -> None:
+    """Retrieves discarded task exception; propagates `NotImplementedError`."""
+    if not task.done() or task.cancelled():
+        return
+    exc = task.exception()
+    if isinstance(exc, NotImplementedError):
+        raise exc
+
+
+async def _cancel_tasks(tasks: tuple[asyncio.Task[Any] | None, ...]) -> None:
+    """Cancels live non-current tasks in `tasks` and awaits their exit."""
+    current = asyncio.current_task()
+    live = [
+        task
+        for task in tasks
+        if task is not None and task is not current and not task.done()
+    ]
+    if not live:
+        return
+    for task in live:
+        task.cancel()
+    await asyncio.wait(live)
+    for task in live:
+        _consume_discarded_task(task)
