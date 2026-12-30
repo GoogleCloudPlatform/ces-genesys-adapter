@@ -22,10 +22,17 @@ from typing import Any
 
 import pytest
 import websockets
+from websockets import frames as ws_frames
+from websockets import protocol as ws_protocol
 
+from src import call_session
+from src import detached_tasks
+from src import genesys_ws
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
+from tests.fakes import clock as fake_clock
+from tests.fakes import genesys_peer
 from tests.fakes import harness
 from tests.fakes import telemetry
 
@@ -134,3 +141,98 @@ async def test_ces_bearer_token_never_sent_to_non_allowlisted_host(
         logs=log_capture,
     )
     harness.verify_log_absent(log_capture, text="fake-token")
+
+
+class _LegacyDrop1006Socket:
+    """Leaf socket that attaches a connected leaf, then drops with 1006."""
+
+    state = ws_protocol.State.OPEN
+
+    def __init__(self, on_first_recv):
+        self._on_first_recv = on_first_recv
+        self._dropped = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if not self._dropped:
+            self._dropped = True
+            self._on_first_recv()
+        raise websockets.exceptions.ConnectionClosedError(
+            ws_frames.Close(1006, "drop"), None
+        )
+
+    async def send(self, data: str | bytes) -> None:
+        del data
+        raise websockets.exceptions.ConnectionClosedError(
+            ws_frames.Close(1006, "drop"), None
+        )
+
+
+async def _run_legacy_1006_drop(cap: telemetry.LogCapture) -> dict[str, Any]:
+    transport = ces_server.FakeCesTransport()
+
+    def _attach_connected_leaf() -> None:
+        ws.call._backend._websocket = transport
+
+    ws = genesys_ws.GenesysWS(
+        _LegacyDrop1006Socket(_attach_connected_leaf), "s"
+    )
+    await asyncio.wait_for(ws.handle_connection(), timeout=2.0)
+    ces_closes = [e for e in cap.events if e.log_type == "ces_close"]
+    return {
+        "ces_close_logs": len(ces_closes),
+        "backend_closed": transport.state == ws_protocol.State.CLOSED,
+        "disconnect_initiated": ws.disconnect_initiated,
+    }
+
+
+async def _run_v2_send_disconnect(cap: telemetry.LogCapture) -> dict[str, Any]:
+    clk = fake_clock.FakeClock()
+    tracker = detached_tasks.DetachedTaskTracker(clock=clk)
+    sock = genesys_peer.FakeGenesysSocket()
+    gdeps = genesys_ws.GenesysDeps(detached_tasks=tracker, clock=clk)
+    link = genesys_ws.GenesysWS(sock, "s1", deps=gdeps)
+    link.client_session_id = "genesys-1"
+    bdeps = ces_websocket.CesBackendDeps(
+        connect=ces_server.RefusingCesConnect(),
+        auth_client=ces_server.FakeCesAuthClient(),
+        clock=clk,
+    )
+    cdeps = call_session.CallDeps(
+        backend_factory=lambda le: ces_websocket.CesWebSocketBackend(
+            le, deps=bdeps
+        ),
+        detached_tasks=tracker,
+        clock=clk,
+    )
+    session = call_session.CallSession(link, "s1", deps=cdeps)
+    link.call = session
+    await asyncio.wait_for(link.send_disconnect("completed"), timeout=1.0)
+    ces_closes = [e for e in cap.events if e.log_type == "ces_close"]
+    return {
+        "disconnects": len(sock.messages("disconnect")),
+        "ces_close_logs": len(ces_closes),
+        "call_closed": session._closed,
+    }
+
+
+@pytest.mark.asyncio
+async def test_send_disconnect_closes_legacy_call_on_1006_drop(log_capture):
+    """Legacy 1006 drop closes the call and its backend transport leaf."""
+    legacy = await _run_legacy_1006_drop(log_capture)
+    want = {
+        "ces_close_logs": 1,
+        "backend_closed": True,
+        "disconnect_initiated": True,
+    }
+    harness.verify_contract_terms(legacy, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+async def test_send_disconnect_skips_legacy_call_close_in_v2(log_capture):
+    """v2 send_disconnect skips the legacy call.close() path."""
+    v2 = await _run_v2_send_disconnect(log_capture)
+    want = {"disconnects": 1, "ces_close_logs": 0, "call_closed": False}
+    harness.verify_contract_terms(v2, expected=want, logs=log_capture)

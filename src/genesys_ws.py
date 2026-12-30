@@ -20,17 +20,20 @@ call itself is delegated to `call_session.CallSession`.
 """
 
 import asyncio
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
+import dataclasses
 import json
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 from starlette import websockets as starlette_websockets
 import websockets
 from websockets import protocol
 
 from src import call_session
+from src import detached_tasks as detached_tasks_lib
 from src import redaction
+from src.backends import base
 
 logger = logging.getLogger(__name__)
 
@@ -98,18 +101,51 @@ def select_media(
     return None
 
 
+class OpenCallTracker(Protocol):
+    """Registry interface for tracking live calls owed shutdown drain."""
+
+    def register(self, call: "GenesysWS") -> None:
+        """Registers an open call."""
+
+    def unregister(self, call: "GenesysWS") -> None:
+        """Unregisters a closed call or probe."""
+
+
+@dataclasses.dataclass(frozen=True)
+class GenesysDeps:
+    """Injected runtime collaborators for `GenesysWS`."""
+
+    backend_factory: (
+        Callable[[base.LogExtra], base.VirtualAgentBackend] | None
+    ) = None
+    detached_tasks: detached_tasks_lib.DetachedTaskTracker | None = None
+    open_calls: OpenCallTracker | None = None
+    clock: base.Clock = dataclasses.field(default_factory=base.SystemClock)
+    is_draining: Callable[[], bool] = lambda: False
+
+
 class GenesysWS:
     """AudioHook server side of one Genesys connection."""
 
-    def __init__(self, websocket: Any, adapter_session_id: str):
-        """Initializes the handler.
-
-        Args:
-          websocket: The Genesys socket (websockets `Protocol` interface).
-          adapter_session_id: UUID the adapter assigned to this connection.
-        """
+    def __init__(
+        self,
+        websocket: Any,
+        adapter_session_id: str,
+        *,
+        deps: GenesysDeps | None = None,
+    ):
+        """Initializes one AudioHook handler with injected collaborators."""
+        resolved = deps or GenesysDeps()
         self.websocket = websocket
         self.adapter_session_id = adapter_session_id
+        self._backend_factory = resolved.backend_factory
+        self._detached_tasks = resolved.detached_tasks
+        self._open_calls = resolved.open_calls
+        self._clock = resolved.clock
+        self._is_draining = resolved.is_draining
+        self._init_protocol_state()
+
+    def _init_protocol_state(self) -> None:
         self.call: call_session.CallSession | None = None
         self.last_server_sequence_number = 0
         self.last_client_sequence_number = 0
@@ -118,6 +154,13 @@ class GenesysWS:
         self.disconnect_initiated = False
         self.is_probe = False
         self._teardown_task: asyncio.Task[None] | None = None
+
+    def _is_v2_mode(self) -> bool:
+        """Returns whether this connection runs the v2 `CallSession` path."""
+        return (
+            self._backend_factory is not None
+            or self._detached_tasks is not None
+        )
 
     def _log_extra(
         self, log_type: str, data: Mapping[str, Any] | None = None
@@ -448,20 +491,46 @@ class GenesysWS:
         )
         await self.send_message(closed_message)
 
+    @staticmethod
+    def _build_disconnect_params(
+        reason: str,
+        info: str | None,
+        output_variables: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        parameters: dict[str, Any] = {"reason": reason}
+        if info:
+            parameters["info"] = info
+        if output_variables:
+            parameters["outputVariables"] = {
+                key: (
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, default=str)
+                )
+                for key, value in output_variables.items()
+            }
+        return parameters
+
+    async def _close_legacy_call_for_disconnect(self) -> None:
+        if self.call is None or self._is_v2_mode():
+            return
+        logger.info(
+            "Stopping audio and clearing queues...",
+            extra=self._log_extra("genesys_disconnect_audio_drain"),
+        )
+        await self.call.close()
+        logger.info(
+            "Audio queues cleared and tasks cleaned up.",
+            extra=self._log_extra("genesys_disconnect_audio_drain"),
+        )
+
     async def send_disconnect(
         self,
         reason: str = "completed",
         info: str | None = None,
         output_variables: Mapping[str, Any] | None = None,
     ) -> None:
-        """Stops the call and sends an AudioHook `disconnect` message.
-
-        Args:
-          reason: `completed`, `error` or `unauthorized`.
-          info: Optional detail for `error` disconnects.
-          output_variables: Variables returned to Genesys; non-string values
-            are JSON-encoded.
-        """
+        """Sends AudioHook `disconnect`; closes legacy calls before sending."""
         if self.disconnect_initiated:
             logger.info(
                 "Disconnect already in progress, skipping duplicate call",
@@ -480,29 +549,11 @@ class GenesysWS:
                 },
             ),
         )
-        parameters: dict[str, Any] = {"reason": reason}
-        if info:
-            parameters["info"] = info
-        if output_variables:
-            parameters["outputVariables"] = {
-                key: (
-                    value
-                    if isinstance(value, str)
-                    else json.dumps(value, default=str)
-                )
-                for key, value in output_variables.items()
-            }
+        parameters = self._build_disconnect_params(
+            reason, info, output_variables
+        )
         disconnect_message = self._reply("disconnect", parameters)
-        if self.call:
-            logger.info(
-                "Stopping audio and clearing queues...",
-                extra=self._log_extra("genesys_disconnect_audio_drain"),
-            )
-            await self.call.close()
-            logger.info(
-                "Audio queues cleared and tasks cleaned up.",
-                extra=self._log_extra("genesys_disconnect_audio_drain"),
-            )
+        await self._close_legacy_call_for_disconnect()
         logger.info(
             "Sending disconnect message to Genesys",
             extra=self._log_extra(
