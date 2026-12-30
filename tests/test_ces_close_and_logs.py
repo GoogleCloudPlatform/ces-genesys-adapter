@@ -22,7 +22,9 @@ from typing import Any
 
 import pytest
 import websockets
+from websockets import datastructures as ws_ds
 from websockets import frames as ws_frames
+from websockets import http11 as ws_http11
 from websockets import protocol as ws_protocol
 
 from src import call_session
@@ -416,3 +418,180 @@ async def test_close_or_drop_during_setup_fail_disconnect_emits_one_end(
         connected=False,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+_QUOTA = base.SYS_ERROR_RESOURCE_EXHAUSTED
+
+
+def _http_err(status: int) -> websockets.exceptions.InvalidStatus:
+    return websockets.exceptions.InvalidStatus(
+        ws_http11.Response(status, f"HTTP {status}", ws_ds.Headers())
+    )
+
+
+def _status_connect(status: int):
+    calls = [0]
+
+    async def err_connect(uri: str, **_kw):
+        del uri
+        calls[0] += 1
+        raise _http_err(status)
+
+    return err_connect, calls
+
+
+class _FailingAuth(ces_server.FakeCesAuthClient):
+
+    def __init__(self, exc: Exception):
+        super().__init__()
+        self._exc = exc
+
+    async def get_token(self) -> str:
+        self.token_calls += 1
+        raise self._exc
+
+
+async def _run_stalled_setup_3s_cap():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        for retry_idx, backoff_s in ((0, 0.0), (1, 0.25), (2, 0.5)):
+            if retry_idx:
+                await h.wait_until(
+                    lambda n=retry_idx: (
+                        h.clock.pending_timers >= 1
+                        and sum(
+                            1
+                            for e in h.logs.events
+                            if e.log_type == "backend_open_retry"
+                        )
+                        >= n
+                    )
+                )
+                await h.clock.advance(backoff_s)
+            await h.wait_until(h.config_stalled.is_set)
+            h.config_stalled.clear()
+            step = 1.0 if retry_idx < 2 else max(0.0, 3.0 - h.clock.now())
+            await h.clock.advance(step)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        ends = [e.record for e in h.logs.events if e.log_type == "call_end"]
+        duration_ms = ends[0].get("duration_ms") if ends else None
+        out = {
+            **h.call_outcome(),
+            "aborts": h.ces_aborts,
+            "connect_calls": h.connect_calls,
+            "duration_ms": duration_ms,
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_setup_attempt_past_1s_aborts_socket_and_respects_3s_cap():
+    """Stalled config aborts socket at 1 s attempt cap and ends at 3 s cap."""
+    out, logs = await _run_stalled_setup_3s_cap()
+    logs.verify_events(["backend_open_retry", "call_end"])
+    want = dict(
+        aborts=3,
+        connect_calls=3,
+        duration_ms=3000,
+        disc_reason="error",
+        disc_info=base.INFO_SETUP_FAILED,
+        disc_vars=None,
+        end_cause="setup_error",
+        end_code="DEADLINE_EXCEEDED",
+        end_sys_error=None,
+        readiness_events=1,
+        readiness_errors=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_setup_http_429_retries_to_resource_exhausted_no_readiness_err():
+    """HTTP 429 retries twice then maps to CES_RESOURCE_EXHAUSTED, 0 errors."""
+    connect, calls = _status_connect(429)
+    out, logs = await _run_setup(connect=connect)
+    logs.verify_events(["backend_open_retry", "backend_open_retry", "call_end"])
+    want = dict(
+        connect_calls=3,
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"SYS_ERROR": _QUOTA},
+        end_cause="setup_error",
+        end_code="http_429",
+        end_sys_error=_QUOTA,
+        retries=["http_429", "http_429"],
+        warnings=2,
+        readiness_events=1,
+        readiness_errors=0,
+    )
+    harness.verify_contract_terms(
+        {**out, "connect_calls": calls[0]}, expected=want, logs=logs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc,token_calls,code,r_err,retries,warnings",
+    [
+        (
+            TimeoutError("t"),
+            3,
+            "DEADLINE_EXCEEDED",
+            1,
+            ["DEADLINE_EXCEEDED"] * 2,
+            2,
+        ),
+        (RuntimeError("t"), 1, None, 0, [], 0),
+    ],
+)
+async def test_setup_token_timeout_retries_and_non_timeout_fails_fast(
+    exc, token_calls, code, r_err, retries, warnings
+):
+    """Token timeout retries as DEADLINE_EXCEEDED; non-timeout fails fast."""
+    auth = _FailingAuth(exc)
+    out, logs = await _run_setup(auth=auth)
+    logs.verify_events(["call_end"])
+    want = dict(
+        token_calls=token_calls,
+        disc_reason="error",
+        disc_info=base.INFO_SETUP_FAILED,
+        disc_vars=None,
+        end_cause="setup_error",
+        end_code=code,
+        end_sys_error=None,
+        retries=retries,
+        warnings=warnings,
+        readiness_events=1,
+        readiness_errors=r_err,
+    )
+    harness.verify_contract_terms(
+        {**out, "token_calls": auth.token_calls}, expected=want, logs=logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_http_403_fails_fast_without_retry():
+    """HTTP 403 fails fast on attempt 1 with zero readiness errors."""
+    connect, calls = _status_connect(403)
+    out, logs = await _run_setup(connect=connect)
+    logs.verify_events(["call_end"])
+    want = dict(
+        connect_calls=1,
+        disc_reason="error",
+        disc_info=base.INFO_SETUP_FAILED,
+        disc_vars=None,
+        end_cause="setup_error",
+        end_code="http_403",
+        end_sys_error=None,
+        retries=[],
+        warnings=0,
+        readiness_events=1,
+        readiness_errors=0,
+    )
+    harness.verify_contract_terms(
+        {**out, "connect_calls": calls[0]}, expected=want, logs=logs
+    )
