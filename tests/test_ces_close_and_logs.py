@@ -31,6 +31,7 @@ from websockets import protocol as ws_protocol
 from src import call_session
 from src import detached_tasks
 from src import genesys_ws
+from src import pacer
 from src import redaction
 from src import settings
 from src.backends import base
@@ -1263,3 +1264,152 @@ async def test_caller_disconnect_info_and_error_report_never_leak_raw_text(
     harness.verify_contract_terms(
         out, expected=dict(sent=True, leaked=False), logs=logs
     )
+
+
+async def _collect_structured_log_events(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    events: list[dict[str, Any]] = []
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        iv = {
+            "_deployment_id": _DEPLOY,
+            "_conversation_profile_id": "prof-ignored",
+        }
+        await h.exchange(harness.open_frame(iv=iv), until="opened")
+        ces = h.ces_server.connections[0]
+        await ces.send_audio(3200)
+        await h.wait_until(_has_log(h, "ces_pacer_prime"))
+        await ces.send({"interruptionSignal": {}})
+        await h.wait_until(_has_log(h, "ces_recv_interruption_clear"))
+        await ces.send({"sessionOutput": {"payload": {"dtmf": "123"}}})
+        await h.wait_until(_has_log(h, "ces_recv_agent_dtmf"))
+        h.genesys.push(_frame("error", {"code": 400, "message": "bad"}))
+        h.genesys.push(harness.open_frame(seq=3))
+        await h.wait_until(_has_log(h, "genesys_unexpected_message"))
+        big = {f"k{i}": "x" * 2000 for i in range(25)}
+        await ces.send({"endSession": {"metadata": {"params": big}}})
+        await h.wait_until(_has_log(h, "call_end"), step_s=0.5)
+        events.extend(dict(e.record) for e in h.logs.events)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2(connect=_flaky_connect()[0])
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(
+            lambda: bool(h.genesys.messages("opened")), step_s=0.1
+        )
+        await h.ces_server.connections[0].connection.close(1011, "boom")
+        await h.wait_until(_has_log(h, "call_end"))
+        events.extend(dict(e.record) for e in h.logs.events)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame(iv={}))
+        await h.wait_until(_has_log(h, "call_end"))
+        tr = detached_tasks.DetachedTaskTracker(cap=1, clock=h.clock)
+        hold = asyncio.Event()
+
+        async def _boom():
+            await hold.wait()
+            raise RuntimeError("boom")
+
+        tr.try_submit(_boom(), name="hangup_finish")
+        hold.set()
+        await asyncio.wait_for(tr.drain(1.0), 2.0)
+        events.extend(dict(e.record) for e in h.logs.events)
+    return events
+
+
+async def _run_log_schema_check(monkeypatch) -> dict[str, Any]:
+    schema = telemetry.load_log_event_schema()
+    kw_errs = telemetry.validate_schema_keywords(schema)
+    records = await _collect_structured_log_events(monkeypatch)
+    ev_schemas = schema["$defs"]["event_schemas"]
+    seen = {
+        r.get("log_type") for r in records if r.get("log_type") in ev_schemas
+    }
+    errs = [
+        err for r in records for err in telemetry.validate_log_record(r, schema)
+    ]
+    bad_rec = {"log_type": "call_end_typo", "logger": "src.call_session"}
+    undeclared_caught = bool(telemetry.validate_log_record(bad_rec, schema))
+    want_types = {
+        "backend_open_retry",
+        "call_end",
+        "ces_close_raw",
+        "ces_pacer_prime",
+        "ces_recv_agent_dtmf",
+        "ces_recv_endsession",
+        "ces_recv_interruption_clear",
+        "detached_task_error",
+        "genesys_recv_error",
+        "genesys_unexpected_message",
+        "input_error",
+        "input_ignored",
+        "output_variables_truncated",
+    }
+    return dict(
+        errors=errs,
+        keyword_errors=kw_errs,
+        missing=sorted(want_types - seen),
+        undeclared_caught=undeclared_caught,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ces_and_lifecycle_log_events_match_exported_schema(monkeypatch):
+    """Captured structured log events validate against the JSON schema."""
+    out = await _run_log_schema_check(monkeypatch)
+    want = dict(
+        errors=[], keyword_errors=[], missing=[], undeclared_caught=True
+    )
+    harness.verify_contract_terms(out, expected=want)
+
+
+def _err_report_frame(seq: int, **extra: Any) -> dict[str, Any]:
+    body = {
+        "errorType": "DTMF_FAILURE",
+        "errorMessage": base.INFO_DTMF_FAILED,
+        **extra,
+    }
+    return {
+        "type": "data",
+        "seq": seq,
+        "payload": {"type": "errorReport", "payload": body},
+    }
+
+
+def _check_outbound_wire_contract() -> dict[str, Any]:
+    peer = genesys_peer.FakeGenesysSocket()
+    env = {"version": "2", "seq": 1, "clientseq": 1, "id": "g"}
+    barge = {"entities": [{"type": "barge_in", "data": {}}]}
+    valid = (
+        {**env, "type": "opened", "parameters": {"media": []}},
+        {**env, "type": "disconnect", "parameters": {"reason": "completed"}},
+        {**env, "type": "closed", "parameters": {}},
+        {**env, "type": "event", "parameters": barge},
+        _err_report_frame(2),
+    )
+    for frame in valid:
+        peer.validate_outbound_frame(frame)
+    invalid = (
+        {
+            **env,
+            "type": "disconnect",
+            "parameters": {"reason": "completed", "bogus": 1},
+        },
+        {**env, "type": "bogus", "parameters": {}},
+        _err_report_frame(3, source="CESWS"),
+        _err_report_frame(4, details="raw"),
+    )
+    rejected = 0
+    for frame in invalid:
+        try:
+            peer.validate_outbound_frame(frame)
+        except AssertionError:
+            rejected += 1
+    return dict(valid_ok=len(valid), rejected=rejected)
+
+
+@pytest.mark.asyncio
+async def test_audiohook_outbound_frames_conform_to_wire_contract():
+    """FakeGenesysSocket accepts valid wire frames and rejects violations."""
+    out = _check_outbound_wire_contract()
+    harness.verify_contract_terms(out, expected=dict(valid_ok=5, rejected=4))
