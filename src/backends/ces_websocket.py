@@ -22,6 +22,7 @@ import dataclasses
 import enum
 import json
 import logging
+import random
 from typing import Any, Protocol, TypeVar
 from urllib import parse as urllib_parse
 
@@ -735,6 +736,7 @@ class CesWebSocketBackend:
         # Sockets finish() has detached but not yet torn down; abort() and
         # finish()'s own `finally` abort whatever is still here.
         self._finishing: list[_SocketSlot] = []
+        self._rollover = _RolloverState()
         self._flags = _LifecycleFlags()
 
     @property
@@ -1299,6 +1301,7 @@ class CesWebSocketBackend:
             and event.outcome is base.Outcome.ROLLOVER
         ):
             slot.goaway_received = True
+            self._begin_rollover_window("goaway")
         return event
 
     def _on_agent_output_event(
@@ -1399,6 +1402,272 @@ class CesWebSocketBackend:
             )
         )
 
+    async def rollover(self) -> None:
+        """Moves session to replacement config-only socket; raises open err.
+
+        Contract: in=none; out=None; state=_pending, _rollover;
+        effects=connect replacement, config send, rollover logs;
+        idempotency=non-idemp; errors=BackendOpenError(retryable=False),
+        CancelledError.
+        """
+        prepared, url = self._prepared_target()
+        self._check_not_closing()
+        deadline = self._begin_rollover_window("goaway")
+        self._flags.in_rollover_call = True
+        try:
+            await self._run_rollover_or_fail(url, prepared, deadline)
+        except asyncio.CancelledError:
+            await self._on_rollover_cancelled()
+            raise
+        finally:
+            self._flags.in_rollover_call = False
+
+    def _check_not_closing(self) -> None:
+        """Fails closed with `BackendOpenError` once teardown has started."""
+        if self._flags.closing:
+            raise base.BackendOpenError(
+                base.INFO_SESSION_ENDED_UNEXPECTEDLY, retryable=False
+            )
+
+    def _begin_rollover_window(self, cause: str) -> float:
+        """Anchors the 5.0 s window once; returns its deadline."""
+        if not self._rollover.active:
+            self._rollover.begin(self._clock.now(), cause)
+        assert self._rollover.started_at is not None
+        return self._rollover.started_at + ROLLOVER_BUDGET_S
+
+    async def _run_rollover_or_fail(
+        self, url: str, prepared: _PreparedSession, deadline: float
+    ) -> None:
+        """Runs attempts; ends an error outside the contract as `failed`."""
+        try:
+            await self._run_rollover_attempts(url, prepared, deadline)
+        except base.BackendOpenError:
+            raise
+        except Exception as err:
+            await self._on_rollover_unexpected_error(err)
+            raise base.BackendOpenError(
+                base.INFO_SESSION_ENDED_UNEXPECTEDLY, retryable=False
+            ) from err
+
+    async def _run_rollover_attempts(
+        self, url: str, prepared: _PreparedSession, deadline: float
+    ) -> None:
+        """Runs bounded rollover attempts until a replacement opens."""
+        while True:
+            await self._prepare_next_attempt(deadline)
+            slot = await self._try_open_replacement(url, prepared, deadline)
+            if slot is None:
+                continue
+            return
+
+    async def _prepare_next_attempt(self, deadline: float) -> None:
+        """Enforces attempt/time budget, waits backoff, increments counter."""
+        delay = self._check_budget_and_delay(deadline)
+        if delay > 0:
+            await self._clock.sleep(delay)
+        self._check_not_closing()
+        if self._clock.now() >= deadline:
+            self._raise_terminal_rollover("exhausted")
+        self._rollover.next_attempt()
+
+    def _check_budget_and_delay(self, deadline: float) -> float:
+        """Validates attempt cap and 5 s window; returns backoff delay."""
+        if self._rollover.attempt >= ROLLOVER_MAX_ATTEMPTS:
+            self._raise_terminal_rollover("exhausted")
+        delay = self._retry_delay_for_attempt(self._rollover.attempt + 1)
+        remaining = deadline - self._clock.now()
+        if remaining <= 0 or delay >= remaining:
+            self._raise_terminal_rollover("exhausted")
+        return delay
+
+    def _retry_delay_for_attempt(self, attempt: int) -> float:
+        """Returns capped full-jitter delay in seconds (0.0 for attempt 1)."""
+        if attempt <= 1:
+            return 0.0
+        idx = min(attempt - 2, len(ROLLOVER_BACKOFF_CAPS_S) - 1)
+        cap = ROLLOVER_BACKOFF_CAPS_S[idx]
+        if self._jitter is not None:
+            return max(0.0, min(cap, self._jitter(cap)))
+        return random.uniform(0.0, cap)
+
+    async def _try_open_replacement(
+        self, url: str, prepared: _PreparedSession, deadline: float
+    ) -> _SocketSlot | None:
+        """Opens one config-only replacement slot; returns None on retryable."""
+        await self._abort_retiring_slots()
+        self._check_not_closing()
+        timeout_s = self._attempt_timeout(deadline)
+        try:
+            socket = await self._open_bounded_socket(
+                url,
+                lambda ws: self._send_rollover_config(ws, prepared),
+                timeout_s,
+            )
+        except (
+            base.BackendOpenError,
+            websockets.exceptions.ConnectionClosed,
+        ) as err:
+            open_err = self._as_replacement_open_error(err)
+            self._handle_attempt_failure(
+                _failure_from_open_error(open_err), open_err.retryable, deadline
+            )
+            return None
+        return self._install_pending_slot(socket)
+
+    def _as_replacement_open_error(
+        self,
+        err: base.BackendOpenError | websockets.exceptions.ConnectionClosed,
+    ) -> base.BackendOpenError:
+        """Logs raw close if needed and classifies replacement open error."""
+        if isinstance(err, base.BackendOpenError):
+            return err
+        self._log_close_raw(*_close_code_from_error(err))
+        return self._classify_open_error_checked(err)
+
+    def _install_pending_slot(self, socket: CesTransport) -> _SocketSlot:
+        """Installs `socket` as `_pending`, or aborts it if teardown started."""
+        if self._flags.closing:
+            _abort_transport(socket)
+            raise base.BackendOpenError(
+                base.INFO_SESSION_ENDED_UNEXPECTEDLY, retryable=False
+            )
+        slot = _SocketSlot(socket=socket, role=_SocketRole.REPLACEMENT)
+        self._pending = slot
+        self._start_slot(slot)
+        return slot
+
+    async def _abort_retiring_slots(self) -> None:
+        """Drops any retiring old sockets before opening a replacement."""
+        if not self._retire_tasks:
+            return
+        entries = list(self._retire_tasks.items())
+        self._retire_tasks.clear()
+        for _, slot in entries:
+            slot.mark_retired()
+            _abort_transport(slot.socket)
+        await _cancel_tasks([task for task, _ in entries])
+
+    def _handle_attempt_failure(
+        self, failure: _RolloverFailure, retryable: bool, deadline: float
+    ) -> None:
+        """Records a failed attempt; raises if terminal, else logs a retry."""
+        self._check_not_closing()
+        self._rollover.last_failure = failure
+        if not retryable:
+            self._raise_terminal_rollover("failed", failure)
+        if (
+            self._rollover.attempt >= ROLLOVER_MAX_ATTEMPTS
+            or self._clock.now() >= deadline
+        ):
+            self._raise_terminal_rollover("exhausted", failure)
+        self._emit_rollover_log(
+            self._build_rollover_record("retrying", failure.status, None)
+        )
+
+    def _raise_terminal_rollover(
+        self, outcome: str, failure: _RolloverFailure | None = None
+    ) -> None:
+        """Ends rollover with terminal log/cleanup and raises open error."""
+        resolved = (
+            failure
+            or self._rollover.last_failure
+            or _RolloverFailure(
+                code="DEADLINE_EXCEEDED",
+                sys_error=None,
+                is_availability_error=True,
+                status="DEADLINE_EXCEEDED",
+            )
+        )
+        self._end_rollover_with_failure(outcome, resolved)
+        raise resolved.to_open_error()
+
+    def _end_rollover_with_failure(
+        self, outcome: str, failure: _RolloverFailure
+    ) -> None:
+        """Logs terminal rollover outcome and clears rollover state."""
+        self._emit_rollover_log(
+            self._build_rollover_record(outcome, failure.status, None)
+        )
+        self._rollover.reset()
+
+    async def _on_rollover_cancelled(self) -> None:
+        """Handles call-end cancel: cleans state synchronously, aborts slot."""
+        self._emit_rollover_cancelled_if_active()
+        pending = self._pending
+        self._pending = None
+        if pending is not None:
+            await self._teardown_slot(pending, abort_socket=True)
+
+    async def _on_rollover_unexpected_error(self, err: Exception) -> None:
+        """Logs `failed` and aborts any installed replacement slot."""
+        logger.error(
+            "CES rollover failed unexpectedly",
+            extra=self._log_extra(
+                "ces_rollover_error", {"exc_type": type(err).__name__}
+            ),
+        )
+        if self._rollover.active:
+            self._end_rollover_with_failure(
+                "failed", _INTERNAL_ROLLOVER_FAILURE
+            )
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            await self._teardown_slot(pending, abort_socket=True)
+
+    def _emit_rollover_cancelled_if_active(self) -> None:
+        """Emits `cancelled` if an attempt ran, else resets silently."""
+        if not self._rollover.active:
+            return
+        if self._rollover.attempt >= 1:
+            self._emit_rollover_log(
+                self._build_rollover_record("cancelled", "CANCELLED", None)
+            )
+        self._rollover.reset()
+
+    def _build_rollover_record(
+        self, outcome: str, status: str, gap_ms: int | None
+    ) -> RolloverLogRecord:
+        """Builds validated `RolloverLogRecord` from live state and clock."""
+        started = (
+            self._rollover.started_at
+            if self._rollover.started_at is not None
+            else self._clock.now()
+        )
+        duration_ms = max(0, int((self._clock.now() - started) * 1000))
+        return RolloverLogRecord(
+            outcome=outcome,
+            status=status,
+            cause=self._rollover.cause,
+            attempt=max(1, self._rollover.attempt),
+            duration_ms=duration_ms,
+            gap_ms=gap_ms if outcome == "confirmed" else None,
+        )
+
+    async def _send_rollover_config(
+        self, socket: CesTransport, prepared: _PreparedSession
+    ) -> None:
+        """Sends config-only frame (no variables, kickstart, or history)."""
+        await self._send_setup_frame(
+            socket, _build_ces_config(prepared), "ces_send_config"
+        )
+
+    def _emit_rollover_log(self, entry: RolloverLogRecord) -> None:
+        """Logs one `ces_goaway_rollover` attempt record (never raises)."""
+        level = logging.WARNING if entry.outcome == "retrying" else logging.INFO
+        self._log(
+            level,
+            "ces_goaway_rollover",
+            {
+                "outcome": entry.outcome,
+                "status": entry.status,
+                "cause": entry.cause,
+                "attempt": entry.attempt,
+                "duration_ms": entry.duration_ms,
+                "gap_ms": entry.gap_ms,
+            },
+        )
+
     def _select_teardown_slot(self) -> _SocketSlot | None:
         """Selects old socket while alive and new unconfirmed, else newest."""
         if _is_slot_open(self._active) and (
@@ -1419,6 +1688,7 @@ class CesWebSocketBackend:
         `CancelledError` goes on).
         """
         self._flags.closing = True
+        self._emit_rollover_cancelled_if_active()
         primary, secondary = self._split_teardown_slots()
         try:
             await self._close_finish_slots(primary, secondary)
@@ -1495,6 +1765,7 @@ class CesWebSocketBackend:
         enqueue; idempotency=idempotent; errors=none.
         """
         self._flags.closing = True
+        self._emit_rollover_cancelled_if_active()
         tasks = self._abort_all_slots_sync()
         self._finalize_teardown_state()
         await _cancel_tasks(tasks)

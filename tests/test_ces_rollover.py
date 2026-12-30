@@ -16,15 +16,26 @@
 
 # pylint: disable=protected-access
 
+import asyncio
 from collections.abc import Callable
+from typing import Any
 
 import pytest
+import websockets
 
 from src.backends import base
 from src.backends import ces_websocket
+from tests.fakes import ces_server
 from tests.fakes import harness
+from tests.fakes import telemetry
 
 _QUOTA = base.SYS_ERROR_RESOURCE_EXHAUSTED
+_DEPLOY = "projects/p1/locations/us/apps/app1/deployments/dep1"
+_ROLLOVER_START = base.SessionStart(
+    session_id="s1",
+    input_variables={"_deployment_id": _DEPLOY, "tier": "vip"},
+    initial_message="hello",
+)
 
 
 async def _run_close_on_config(*, code: int, reason: str):
@@ -454,3 +465,205 @@ def test_rollover_failure_mappers_preserve_code_sys_error_and_availability(
     failure = factory()
     result = _measure_failure(failure)
     harness.verify_contract_terms(result, expected=expected)
+
+
+_RL_KEYS = ("outcome", "status", "cause", "attempt", "gap_ms")
+
+
+def _rollover_logs(logs: telemetry.LogCapture) -> list[tuple[Any, ...]]:
+    return [
+        (e.level, *(e.record.get(k) for k in _RL_KEYS))
+        for e in logs.events
+        if e.log_type == "ces_goaway_rollover"
+    ]
+
+
+async def _drive_backoff(task, clk, pending):
+    for _ in range(5000):
+        if task.done():
+            return
+        if pending and clk.pending_timers:
+            await clk.advance(pending.pop(0))
+        else:
+            await clk.sleep(0)
+    raise TimeoutError("Rollover task did not complete")
+
+
+async def _close_ces(ces, *, code: int, reason: str):
+    if code == 1006:
+        ces.connection.transport.abort()
+    else:
+        await ces.connection.close(code, reason)
+    await ces.closed.wait()
+
+
+def _closing_dialer(*, close_on: set[int]):
+    count = [0]
+
+    async def dial(uri: str, **kw: Any):
+        count[0] += 1
+        ws = await websockets.connect(uri, **kw)
+        if count[0] in close_on:
+            await asyncio.wait_for(ws.wait_closed(), 2.0)
+        return ws
+
+    return dial, count
+
+
+def _rollover_script(*, close_idx: set[int], code: int, reason: str):
+    async def script(idx: int, ces: ces_server.FakeCesConnection):
+        if idx in close_idx:
+            await _close_ces(ces, code=code, reason=reason)
+            return
+        await ces.wait_for(lambda m: "config" in m)
+        if idx == 0:
+            await ces.send_audio(160)
+        await ces.closed.wait()
+
+    return script
+
+
+def _make_jitter_recorder(pending: list[float]) -> Callable[[float], float]:
+    def _record_jitter(cap: float) -> float:
+        pending.append(cap)
+        return cap
+
+    return _record_jitter
+
+
+async def _run_goaway_rollover(h, *, connect):
+    pending: list[float] = []
+    deps = ces_websocket.CesBackendDeps(
+        connect=connect,
+        auth_client=ces_server.FakeCesAuthClient(),
+        clock=h.clock,
+        jitter=_make_jitter_recorder(pending),
+    )
+    be = ces_websocket.CesWebSocketBackend(
+        lambda t, d=None: {"log_type": t, **(d or {})},
+        h.ces_server.base_url,
+        deps=deps,
+    )
+    be.prepare(_ROLLOVER_START)
+    await be.open(deadline=h.clock.now() + 3.0)
+    await asyncio.wait_for(be.receive(), 2.0)
+    await h.trigger_goaway(0)
+    goaway = await asyncio.wait_for(be.receive(), 2.0)
+    task = asyncio.create_task(be.rollover())
+    await _drive_backoff(task, h.clock, pending)
+    return be, goaway, task
+
+
+async def _run_exhausted_rollover(*, code: int, reason: str):
+    dial, count = _closing_dialer(close_on={2, 3, 4, 5})
+    script = _rollover_script(close_idx={1, 2, 3, 4}, code=code, reason=reason)
+    cfg = harness.HarnessConfig(script=script)
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            be, _, task = await _run_goaway_rollover(h, connect=dial)
+            err = task.exception()
+            await be.abort()
+        return {
+            "exc_type": type(err).__name__,
+            "retryable": getattr(err, "retryable", None),
+            "code": getattr(err, "code", None),
+            "sys_error": getattr(err, "sys_error", None),
+            "avail": getattr(err, "is_availability_error", None),
+            "info": getattr(err, "caller_info", None),
+            "connects": count[0],
+            "elapsed_ms": int(h.clock.now() * 1000),
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+def _want_exhausted(code: int, *, sys_error: str | None, avail: bool):
+    st = str(code)
+    return {
+        "exc_type": "BackendOpenError",
+        "retryable": False,
+        "code": st,
+        "sys_error": sys_error,
+        "avail": avail,
+        "info": base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        "connects": 5,
+        "elapsed_ms": 1750,
+        "records": [
+            ("WARNING", "retrying", st, "goaway", i, None) for i in range(1, 4)
+        ]
+        + [("INFO", "exhausted", st, "goaway", 4, None)],
+    }
+
+
+@pytest.mark.asyncio
+async def test_rollover_quota_1011_exhausted_maps_to_sys_error():
+    """Spent rollover quota 1011 raises CES_RESOURCE_EXHAUSTED, non-avail."""
+    out, logs = await asyncio.wait_for(
+        _run_exhausted_rollover(code=1011, reason="RESOURCE_EXHAUSTED"), 5.0
+    )
+    want = _want_exhausted(1011, sys_error=_QUOTA, avail=False)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,reason",
+    [(1011, "DEADLINE_EXCEEDED"), (1011, "UNAVAILABLE"), (1006, "")],
+)
+async def test_rollover_retryable_closes_retry_and_exhaust_to_error(
+    code, reason
+):
+    """Retryable 1011 deadline/unavailable and 1006 exhaust to avail error."""
+    out, logs = await asyncio.wait_for(
+        _run_exhausted_rollover(code=code, reason=reason), 5.0
+    )
+    want = _want_exhausted(code, sys_error=None, avail=True)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_config_only_and_trigger_goaway():
+    dial, _ = _closing_dialer(close_on={2})
+    script = _rollover_script(close_idx={1}, code=1006, reason="")
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(script=script)
+    ) as h:
+        async with h.ces_server:
+            be, goaway, task = await _run_goaway_rollover(h, connect=dial)
+            records = _rollover_logs(h.logs)
+            await be._pending.socket.close()
+            await asyncio.wait_for(
+                h.ces_server.connections[2].closed.wait(), 2.0
+            )
+            msgs = list(h.ces_server.connections[2].received)
+            await be.abort()
+        return {
+            "goaway_outcome": getattr(goaway, "outcome", None),
+            "repl_keys": sorted(msgs[0].keys()),
+            "repl_n": len(msgs),
+            "same_session": msgs[0]["config"].get("session")
+            == be.ces_session_id,
+            "has_history": "historicalContexts" in msgs[0]["config"],
+            "deployment": msgs[0]["config"].get("deployment"),
+            "elapsed_ms": int(h.clock.now() * 1000),
+            "records": records,
+            "task_err": task.exception(),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_sends_config_only_and_honors_trigger_goaway():
+    """trigger_goaway anchors window; replacement sends config-only frame."""
+    out, logs = await asyncio.wait_for(
+        _run_config_only_and_trigger_goaway(), 5.0
+    )
+    want = {
+        "goaway_outcome": base.Outcome.ROLLOVER,
+        "repl_keys": ["config"],
+        "repl_n": 1,
+        "same_session": True,
+        "has_history": False,
+        "deployment": _DEPLOY,
+        "elapsed_ms": 250,
+        "records": [("WARNING", "retrying", "1006", "goaway", 1, None)],
+        "task_err": None,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)

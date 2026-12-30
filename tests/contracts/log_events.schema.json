@@ -39,6 +39,12 @@
           "gap_ms": {"type": ["integer", "null"], "minimum": 0}
         }
       },
+      "ces_rollover_error": {
+        "required": ["exc_type"],
+        "properties": {
+          "exc_type": {"type": "string"}
+        }
+      },
       "backend_open_retry": {
         "required": ["attempt", "code", "error"],
         "properties": {
