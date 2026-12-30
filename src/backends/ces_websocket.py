@@ -319,7 +319,10 @@ class CesWebSocketBackend:
                 exc_info=True,
                 extra=self._log_extra("ces_send_audio_error", None),
             )
-            raise base.BackendSendError(str(err)) from err
+            raise base.BackendSendError(
+                base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+                error_type="AUDIO_SEND_FAILURE",
+            ) from err
 
     async def send_dtmf(self, digit: str) -> None:
         """Sends one DTMF digit.
@@ -459,7 +462,11 @@ class CesWebSocketBackend:
                 exc_info=True,
                 extra=self._log_extra("ces_listener_error", None),
             )
-            return base.BackendError(f"CES Listen Error: {err}")
+            return base.BackendError(
+                caller_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+                outcome=base.Outcome.FATAL,
+                message=f"CES Listen Error: {err}",
+            )
 
     def _translate(self, data: Mapping[str, Any]) -> base.BackendEvent | None:
         session_output = data.get("sessionOutput")
@@ -538,14 +545,10 @@ class CesWebSocketBackend:
 def _dtmf_send_error(
     redacted_digit: Any, err: Exception
 ) -> base.BackendSendError:
-    """Classifies a DTMF send failure for the Genesys error report."""
-    details = {"digit": redacted_digit, "originalError": str(err)}
-    error_type = "DTMF_FAILURE"
-    if "INVALID_ARGUMENT" in str(err) or "Invalid value" in str(err):
-        error_type = "API_INVALID_ARGUMENT"
-        details["violatedField"] = "realtime_input.dtmf"
-    elif "DEADLINE_EXCEEDED" in str(err):
-        error_type = "API_DEADLINE_EXCEEDED"
-    return base.BackendSendError(
-        "Failed to send DTMF to CES.", error_type=error_type, details=details
+    """Returns fixed caller-safe DTMF send error without leaking internals."""
+    del redacted_digit, err
+    send_err = base.BackendSendError(
+        base.INFO_DTMF_FAILED, error_type="DTMF_FAILURE"
     )
+    send_err.details = {}
+    return send_err
