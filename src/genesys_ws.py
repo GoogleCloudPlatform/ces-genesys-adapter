@@ -153,6 +153,7 @@ class GenesysWS:
         self.conversation_id: str | None = None
         self.disconnect_initiated = False
         self.is_probe = False
+        self._selected_media: dict[str, Any] | None = None
         self._teardown_task: asyncio.Task[None] | None = None
 
     def _is_v2_mode(self) -> bool:
@@ -394,6 +395,31 @@ class GenesysWS:
                 "error", "No compatible audio media offered."
             )
             return
+        self._selected_media = selected_media
+        await self._send_opened_frame(selected_media)
+
+    async def send_opened(self) -> None:
+        """Sends AudioHook `opened` echoing the negotiated `selected_media`."""
+        if self._selected_media is None:
+            raise RuntimeError("Cannot send opened before media selection.")
+        await self._send_opened_frame(self._selected_media)
+
+    async def send_closed(self) -> None:
+        """Sends AudioHook `closed` acknowledgement frame to Genesys."""
+        closed_message = self._reply("closed", {})
+        logger.info(
+            "Sending 'closed' message to Genesys",
+            extra=self._log_extra(
+                "genesys_send_closed",
+                {"closed_message": redaction.redact(closed_message)},
+            ),
+        )
+        await self.send_message(closed_message)
+
+    async def _send_opened_frame(
+        self, selected_media: Mapping[str, Any]
+    ) -> None:
+        """Sends AudioHook `opened` frame echoing `selected_media`."""
         opened_message = self._reply(
             "opened", {"startPaused": False, "media": [selected_media]}
         )
