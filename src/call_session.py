@@ -21,11 +21,15 @@ rollover and teardown.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import dataclasses
+import enum
 import json
 import logging
+import random
 from typing import Any, Protocol
 
+from src import audio as audio_lib
 from src import health
 from src import pacer
 from src import redaction
@@ -39,12 +43,200 @@ logger = logging.getLogger(__name__)
 HANGUP_WRAPUP_TIMEOUT_S = 5.0
 # Longest wait for agent audio to finish playing before `disconnect`.
 PLAYBACK_DRAIN_CAP_S = 1.5
+
+CALL_END_CAUSES = (
+    "agent_end",
+    "duration_limit",
+    "instance_shutdown",
+    "caller_close",
+    "genesys_drop",
+    "probe",
+    "backend_error",
+    "setup_error",
+    "invalid_input",
+    "no_media",
+    "no_open",
+)
+_CALL_END_CAUSES_SET = frozenset(CALL_END_CAUSES)
+_VALID_SYS_ERRORS = frozenset(
+    {
+        base.SYS_ERROR_RESOURCE_EXHAUSTED,
+        base.SYS_ERROR_UNSUPPORTED_PAYLOAD,
+        base.SYS_ERROR_CALL_DURATION_LIMIT,
+        base.SYS_ERROR_INSTANCE_SHUTDOWN,
+    }
+)
+_VALID_END_KINDS = frozenset({"end", "handoff", "transfer"})
+_REQUIRED_SYS_ERROR_BY_CAUSE: Mapping[str, str] = {
+    "duration_limit": base.SYS_ERROR_CALL_DURATION_LIMIT,
+    "instance_shutdown": base.SYS_ERROR_INSTANCE_SHUTDOWN,
+}
+
+
+def _full_jitter(cap_s: float) -> float:
+    """Returns a full-jitter delay in `[0.0, max(0.0, cap_s)]` seconds."""
+    return random.uniform(0.0, max(0.0, cap_s))
+
+
+class CallState(enum.Enum):
+    """Per-call lifecycle state machine.
+
+    Invariants:
+      - Transitions follow OPENING -> ACTIVE <-> ROLLING -> ENDING|HANGING_UP
+        -> CLOSED; OPENING may also exit to ENDING, HANGING_UP, or CLOSED.
+      - CLOSED is strictly absorbing (zero outgoing transitions).
+      - ENDING -> HANGING_UP is forbidden so caller close/drop during drain
+        preserves the ENDING cause without sending a second disconnect.
+    """
+
+    OPENING = "opening"
+    ACTIVE = "active"
+    ROLLING = "rolling"
+    ENDING = "ending"
+    HANGING_UP = "hanging_up"
+    CLOSED = "closed"
+
+
+_ALLOWED_STATE_TRANSITIONS: Mapping[CallState, frozenset[CallState]] = {
+    CallState.OPENING: frozenset(
+        {
+            CallState.ACTIVE,
+            CallState.ENDING,
+            CallState.HANGING_UP,
+            CallState.CLOSED,
+        }
+    ),
+    CallState.ACTIVE: frozenset(
+        {CallState.ROLLING, CallState.ENDING, CallState.HANGING_UP}
+    ),
+    CallState.ROLLING: frozenset(
+        {CallState.ACTIVE, CallState.ENDING, CallState.HANGING_UP}
+    ),
+    CallState.ENDING: frozenset({CallState.CLOSED}),
+    CallState.HANGING_UP: frozenset({CallState.CLOSED}),
+    CallState.CLOSED: frozenset(),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class CallEndRecord:
+    """Validated fields recorded on the single terminal `call_end` event.
+
+    Invariants:
+      - `cause` is one of `CALL_END_CAUSES`.
+      - `sys_error` is None or a known `SYS_ERROR` constant; when non-None for
+        `duration_limit` or `instance_shutdown` it matches that cause.
+      - `end_kind` is None or in `{end, handoff, transfer}`, and non-None only
+        when `cause == "agent_end"`.
+      - `probe` carries neither `code` nor `sys_error`; `code` is never `""`.
+    """
+
+    cause: str
+    code: str | None = None
+    sys_error: str | None = None
+    end_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        """Enforces `CallEndRecord` invariants at construction."""
+        self._validate_members()
+        self._validate_pairing()
+        if self.code is not None and not self.code:
+            raise ValueError("CallEndRecord.code must be non-empty or None")
+
+    def _validate_members(self) -> None:
+        """Checks `cause`, `sys_error`, and `end_kind` against valid sets."""
+        if self.cause not in _CALL_END_CAUSES_SET:
+            raise ValueError(f"Unknown call_end cause: {self.cause!r}")
+        if (
+            self.sys_error is not None
+            and self.sys_error not in _VALID_SYS_ERRORS
+        ):
+            raise ValueError(f"Unknown sys_error: {self.sys_error!r}")
+        if self.end_kind is not None and self.end_kind not in _VALID_END_KINDS:
+            raise ValueError(f"Unknown end_kind: {self.end_kind!r}")
+
+    def _validate_pairing(self) -> None:
+        """Checks cross-field pairing rules between `cause` and attributes."""
+        if self.end_kind is not None and self.cause != "agent_end":
+            raise ValueError("end_kind is only valid for agent_end")
+        expected_sys = _REQUIRED_SYS_ERROR_BY_CAUSE.get(self.cause)
+        if (
+            expected_sys is not None
+            and self.sys_error is not None
+            and self.sys_error != expected_sys
+        ):
+            raise ValueError(
+                f"cause {self.cause!r} incompatible with {self.sys_error!r}"
+            )
+        if self.cause == "probe" and (
+            self.code is not None or self.sys_error is not None
+        ):
+            raise ValueError("probe call_end must not set code or sys_error")
+
+
+@dataclasses.dataclass(frozen=True)
+class _CallEndMetrics:
+    """Computed non-negative timing metrics for the single `call_end` event.
+
+    Invariant:
+      Every non-None millisecond field is an integer >= 0.
+    """
+
+    duration_ms: int
+    setup_ms: int | None
+    agent_idle_ms: int | None
+
+    def __post_init__(self) -> None:
+        """Enforces non-negative bounds on all computed timing metrics."""
+        if self.duration_ms < 0:
+            raise ValueError("duration_ms must be >= 0")
+        if self.setup_ms is not None and self.setup_ms < 0:
+            raise ValueError("setup_ms must be >= 0")
+        if self.agent_idle_ms is not None and self.agent_idle_ms < 0:
+            raise ValueError("agent_idle_ms must be >= 0")
+
+
+@dataclasses.dataclass
+class _CallTiming:
+    """Per-call monotonic timestamps captured from `CallDeps.clock`.
+
+    Invariant:
+      `accepted_at` anchors the 3,540 s duration limit; `open_started_at`
+      anchors `duration_ms` and `setup_ms` once `open` arrives;
+      `last_agent_activity_at` tracks the latest agent audio or end signal.
+    """
+
+    accepted_at: float
+    open_started_at: float | None = None
+    opened_at: float | None = None
+    last_agent_activity_at: float | None = None
+    turn_first_audio_at: float | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class CallDeps:
+    """Injected runtime collaborators for `CallSession`.
+
+    When injecting a non-default `clock`, `backend_factory` must wire that
+    same `Clock` instance into the backend so `open(deadline=...)` compares
+    timestamps on one clock.
+    """
+
+    backend_factory: (
+        Callable[[base.LogExtra], base.VirtualAgentBackend] | None
+    ) = None
+    detached_tasks: Any = None
+    unregister_open_call: Callable[[], None] | None = None
+    clock: base.Clock = dataclasses.field(default_factory=base.SystemClock)
+    jitter: Callable[[float], float] = _full_jitter
+
+
 # Backoff before each retry of a transient open failure, and the total time
 # budget for opening (Genesys is waiting for `opened`).
 OPEN_RETRY_BACKOFFS_S = (0.25, 0.5)
 OPEN_RETRY_BUDGET_S = 3.0
 # 20 ms of PCMU silence, sent to the backend while Genesys is paused.
-SILENCE_FRAME = b"\xff" * 160
+SILENCE_FRAME = audio_lib.SILENCE_FRAME_20MS
 SILENCE_FRAME_S = 0.02
 _HANGUP_SETTLE_S = 0.5
 _ROLLOVER_DRAIN_S = 0.5
@@ -59,6 +251,12 @@ class GenesysLink(Protocol):
     @property
     def disconnect_initiated(self) -> bool:
         """Whether a disconnect or close is already in progress."""
+
+    async def send_opened(self) -> None:
+        """Sends the AudioHook `opened` frame for the negotiated media."""
+
+    async def send_closed(self) -> None:
+        """Sends the AudioHook `closed` acknowledgement frame."""
 
     async def send_disconnect(
         self,
@@ -110,16 +308,20 @@ class CallSession:
         genesys: GenesysLink,
         adapter_session_id: str,
         backend: base.VirtualAgentBackend | None = None,
+        *,
+        deps: CallDeps | None = None,
     ):
-        """Initializes the session; nothing is opened until `start`.
-
-        Args:
-          genesys: The Genesys connection for this call.
-          adapter_session_id: UUID the adapter assigned to this connection.
-          backend: Backend to use; by default one is created by the factory.
-        """
+        """Initializes session state and collaborators without I/O."""
+        resolved = deps or CallDeps()
         self._genesys = genesys
         self.adapter_session_id = adapter_session_id
+        self._state: CallState = CallState.OPENING
+        self._v2_mode: bool = resolved.backend_factory is not None
+        self._detached_tasks = resolved.detached_tasks
+        self._unregister_open_call_fn = resolved.unregister_open_call
+        self._clock = resolved.clock
+        self._jitter = resolved.jitter
+        self._timing = _CallTiming(accepted_at=self._clock.now())
         self.genesys_conv_id: str | None = None
         self.session_id: str | None = None
         self.agent_id: str | None = None
@@ -129,12 +331,18 @@ class CallSession:
         self.endsession_received = False
         # Set when the backend reports end of session, a close or an error.
         self.backend_data_received = asyncio.Event()
-        self._backend = backend or factory.create_backend(self.log_extra)
+        if backend is not None:
+            self._backend = backend
+        elif resolved.backend_factory is not None:
+            self._backend = resolved.backend_factory(self.log_extra)
+        else:
+            self._backend = factory.create_backend(self.log_extra)
         self._pacer = pacer.OutboundPacer(
             send=genesys.send_audio,
             sink_open=genesys.audio_sink_open,
             log_extra=self.log_extra,
             on_error=self._on_pacer_error,
+            clock=self._clock.now,
         )
         self._start: base.SessionStart | None = None
         self._final_params: dict[str, Any] = {}
@@ -147,21 +355,41 @@ class CallSession:
         self._closed = False
 
     @property
+    def state(self) -> CallState:
+        """Current lifecycle state; read-only, idempotent, no errors."""
+        return self._state
+
+    @property
     def connectivity_mode(self) -> str:
-        """The backend's connectivity mode."""
+        """Backend connectivity mode; read-only, idempotent, no errors."""
         return self._backend.mode
 
     @property
     def agent_session_id(self) -> str | None:
-        """CES session name or Dialogflow conversation name."""
+        """CES session or conversation name; read-only, idempotent."""
         return self._backend.agent_session_id
 
     @property
     def ces_session_id(self) -> str | None:
-        """CES session name in `ces` mode; kept for log compatibility."""
+        """CES session resource name or None; read-only, idempotent."""
+        raw_ces_id = getattr(self._backend, "ces_session_id", None)
+        if isinstance(raw_ces_id, str):
+            return raw_ces_id
         if self._backend.mode != "ces":
             return None
         return self._backend.agent_session_id
+
+    def transition_state(self, target: CallState) -> bool:
+        """Applies valid `CallState` move; returns True iff state changed.
+
+        Contract: inputs `(target)`; outputs `bool`; allowed paths per
+        `_ALLOWED_STATE_TRANSITIONS` (`CLOSED` absorbing); effects none;
+        non-idempotent (repeated move returns False); errors none.
+        """
+        if target not in _ALLOWED_STATE_TRANSITIONS[self._state]:
+            return False
+        self._state = target
+        return True
 
     @property
     def pacer(self) -> pacer.OutboundPacer:

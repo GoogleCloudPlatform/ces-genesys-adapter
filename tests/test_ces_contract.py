@@ -31,12 +31,16 @@ import socket
 import unittest
 from unittest import mock
 
+import pytest
+
 from src import auth
 from src import call_session
 from src import genesys_ws
 from src.backends import ces_websocket
 from tests.fakes import ces_server
+from tests.fakes import clock as fake_clock
 from tests.fakes import genesys_peer
+from tests.fakes import harness
 
 _AGENT_ID = "projects/test-proj/locations/us/apps/app-1"
 _DEPLOYMENT_ID = f"{_AGENT_ID}/deployments/dep-1"
@@ -502,6 +506,52 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+
+
+def _apply_call_state_path(
+    session: call_session.CallSession,
+    *,
+    path: tuple[call_session.CallState, ...],
+    after_closed: call_session.CallState,
+) -> dict[str, object]:
+    results = [session.transition_state(step) for step in path]
+    after = session.transition_state(after_closed)
+    return {
+        "valid_results": results,
+        "after_closed_ok": after,
+        "final_state": session.state,
+    }
+
+
+_CS = call_session.CallState
+_VALID_STATE_PATHS = [
+    ((_CS.ACTIVE, _CS.ROLLING, _CS.ACTIVE, _CS.ENDING, _CS.CLOSED), _CS.ACTIVE),
+    ((_CS.ACTIVE, _CS.ROLLING, _CS.HANGING_UP, _CS.CLOSED), _CS.ROLLING),
+    ((_CS.CLOSED,), _CS.OPENING),
+]
+
+
+@pytest.mark.parametrize("path,after_closed", _VALID_STATE_PATHS)
+def test_call_state_rejects_illegal_transitions_after_closed(
+    path, after_closed
+):
+    """Valid CallState transitions succeed; moves out of CLOSED are rejected."""
+    session = call_session.CallSession(
+        genesys_ws.GenesysWS(FakeGenesysSocket(), "sess-state-1"),
+        "sess-state-1",
+        deps=call_session.CallDeps(clock=fake_clock.FakeClock()),
+    )
+    actual = _apply_call_state_path(
+        session, path=path, after_closed=after_closed
+    )
+    harness.verify_contract_terms(
+        actual,
+        expected={
+            "valid_results": [True] * len(path),
+            "after_closed_ok": False,
+            "final_state": _CS.CLOSED,
+        },
+    )
 
 
 if __name__ == "__main__":
