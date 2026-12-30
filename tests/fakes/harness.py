@@ -27,8 +27,11 @@ from websockets import datastructures as ws_ds
 from websockets import http11 as ws_http11
 
 from src import detached_tasks as dt_lib
+from src import genesys_ws
 from src import health
+from src.backends import ces_websocket
 from tests.fakes.ces_server import CesScript
+from tests.fakes.ces_server import FakeCesAuthClient
 from tests.fakes.ces_server import FakeCesConnection
 from tests.fakes.ces_server import FakeCesServer
 from tests.fakes.clock import FakeClock
@@ -153,6 +156,26 @@ class _StepView:
     expected_types: tuple[str, ...]
 
 
+class _OpenCallCounter:
+    """Tracks registered open calls in `AdapterTestHarness`."""
+
+    def __init__(self) -> None:
+        self._calls: set[genesys_ws.GenesysWS] = set()
+        self.unregisters = 0
+
+    def register(self, call: genesys_ws.GenesysWS) -> None:
+        self._calls.add(call)
+
+    def unregister(self, call: genesys_ws.GenesysWS) -> None:
+        if call in self._calls:
+            self._calls.discard(call)
+            self.unregisters += 1
+
+    @property
+    def count(self) -> int:
+        return len(self._calls)
+
+
 class AdapterTestHarness:
     """Coordinates fakes, health metrics, log capture, and step contracts."""
 
@@ -190,6 +213,9 @@ class AdapterTestHarness:
         self.genesys_send_paused = asyncio.Event()
         self._release_genesys_send = asyncio.Event()
         self.send_order: list[str] = []
+        self._srv_stack = contextlib.AsyncExitStack()
+        self._prev_hc: health.HealthChecker | None = None
+        self.open_calls = _OpenCallCounter()
 
     @classmethod
     def ces_default(
@@ -197,6 +223,59 @@ class AdapterTestHarness:
     ) -> "AdapterTestHarness":
         """Builds the default CES test harness preset."""
         return cls("ces_default", config)
+
+    @classmethod
+    def probe_call(
+        cls, config: HarnessConfig | None = None
+    ) -> "AdapterTestHarness":
+        """Builds the AudioHook null-UUID connection probe preset."""
+        return cls("probe_call", config)
+
+    async def start_v2(
+        self, *, connect=None, auth=None, tracker=None
+    ) -> genesys_ws.GenesysWS:
+        """Starts real `GenesysWS` + v2 `CallSession` against fake leaves."""
+        self._require_entered()
+        await self._srv_stack.enter_async_context(self.ces_server)
+        self._prev_hc = health.health_checker
+        health.health_checker = self.health
+        backend_deps = ces_websocket.CesBackendDeps(
+            connect=connect or self.ces_connect,
+            auth_client=auth or FakeCesAuthClient(),
+            clock=self.clock,
+        )
+        detached = (
+            tracker
+            or self.tracker
+            or dt_lib.DetachedTaskTracker(clock=self.clock)
+        )
+        url = self.ces_server.base_url
+
+        def make_backend(log_extra):
+            return ces_websocket.CesWebSocketBackend(
+                log_extra, url, deps=backend_deps
+            )
+
+        genesys_deps = genesys_ws.GenesysDeps(
+            backend_factory=make_backend,
+            detached_tasks=detached,
+            open_calls=self.open_calls,
+            clock=self.clock,
+        )
+        gws = genesys_ws.GenesysWS(self.genesys, "adapter-1", deps=genesys_deps)
+        self._tasks.append(asyncio.create_task(gws.handle_connection()))
+        await self.clock.sleep(0)
+        return gws
+
+    async def exchange(
+        self, frame: dict[str, Any], *, until: str, step_s: float = 0.0
+    ) -> None:
+        """Pushes `frame` and waits until Genesys receives `until` reply."""
+        before = len(self.genesys.messages(until))
+        self.genesys.push(frame)
+        await self.wait_until(
+            lambda: len(self.genesys.messages(until)) > before, step_s=step_s
+        )
 
     def with_log_sink(self, sink: TextIO) -> "AdapterTestHarness":
         """Configures the failure-dump output stream during arrange."""
@@ -501,6 +580,10 @@ class AdapterTestHarness:
             await self.tracker.drain(1.0)
         self.clock.cancel_pending()
         self.genesys.end()
+        await self._srv_stack.aclose()
+        if self._prev_hc is not None:
+            health.health_checker = self._prev_hc
+            self._prev_hc = None
 
     def _finalize_checks(self, check_faults: bool) -> None:
         if self._failed:

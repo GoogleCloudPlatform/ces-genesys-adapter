@@ -236,3 +236,183 @@ async def test_send_disconnect_skips_legacy_call_close_in_v2(log_capture):
     v2 = await _run_v2_send_disconnect(log_capture)
     want = {"disconnects": 1, "ces_close_logs": 0, "call_closed": False}
     harness.verify_contract_terms(v2, expected=want, logs=log_capture)
+
+
+async def _run_setup(*, connect=None, auth=None, iv=None, step_s: float = 0.25):
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2(connect=connect, auth=auth)
+        h.genesys.push(harness.open_frame(iv=iv))
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=step_s,
+        )
+        return h.call_outcome(), h.logs
+
+
+async def _run_probe_call():
+    ref = ces_server.RefusingCesConnect()
+    async with harness.AdapterTestHarness.probe_call() as h:
+        await h.start_v2(connect=ref)
+        open_msg = harness.open_frame(conv_id=genesys_ws.PROBE_CONVERSATION_ID)
+        await h.exchange(open_msg, until="opened")
+        await h.exchange(harness.close_frame(), until="closed")
+        h.genesys.end()
+        await h.clock.sleep(0)
+        ends = [e.record for e in h.logs.events if e.log_type == "call_end"]
+        out = {
+            **h.call_outcome(),
+            "connect_calls": ref.calls,
+            "setup_ms": ends[0].get("setup_ms") if ends else None,
+        }
+        return out, h.logs
+
+
+async def _run_ping_during_stalled_setup():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(h.config_stalled.is_set)
+        ping = {"version": "2", "type": "ping", "seq": 2, "id": "g"}
+        await h.exchange(ping, until="pong")
+        out = {
+            **h.call_outcome(),
+            "pongs": len(h.genesys.messages("pong")),
+            "aborts": h.ces_aborts,
+        }
+        return out, h.logs
+
+
+async def _run_close_during_stalled_setup():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(h.config_stalled.is_set)
+        await h.exchange(harness.close_frame(), until="closed")
+        out = {
+            **h.call_outcome(),
+            "aborts": h.ces_aborts,
+            "aborted_before_closed": h.aborted_before_closed,
+        }
+        return out, h.logs
+
+
+def _push_close_frame(h: harness.AdapterTestHarness) -> None:
+    h.genesys.push(harness.close_frame())
+
+
+def _drop_1006_socket(h: harness.AdapterTestHarness) -> None:
+    err = websockets.exceptions.ConnectionClosedError(
+        ws_frames.Close(1006, "drop"), None
+    )
+    h.genesys.drop(err)
+
+
+async def _run_cancel_during_setup_disconnect(interrupt):
+    h = (
+        harness.AdapterTestHarness.ces_default()
+        .with_connect_statuses(403)
+        .with_slow_genesys_send("disconnect")
+    )
+    async with h:
+        gws = await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(h.genesys_send_paused.is_set)
+        interrupt(h)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        h.release_genesys_send()
+        out = {
+            **h.call_outcome(),
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "connected": gws.call.is_connected(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_missing_agent_and_deployment_id_fails_in_prepare_before_rpc():
+    """Missing _deployment_id/_agent_id fails in prepare with zero RPCs."""
+    ref = ces_server.RefusingCesConnect()
+    out, logs = await _run_setup(connect=ref, iv={})
+    logs.verify_events(["input_error", "call_end"])
+    want = dict(
+        connect_calls=0,
+        opened=0,
+        disc_reason="error",
+        disc_info=base.INFO_MISSING_AGENT_OR_DEPLOYMENT,
+        disc_vars=None,
+        end_cause="invalid_input",
+        end_code=None,
+        end_sys_error=None,
+        warnings=1,
+        readiness_events=0,
+        readiness_errors=0,
+    )
+    harness.verify_contract_terms(
+        {**out, "connect_calls": ref.calls}, expected=want, logs=logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_probe_call_exits_with_probe_call_end_and_no_backend_open():
+    """Null-UUID probe sends opened/closed and validated probe call_end."""
+    out, logs = await _run_probe_call()
+    logs.verify_events(["genesys_probe", "call_end"])
+    want = dict(
+        opened=1,
+        closed=1,
+        connect_calls=0,
+        end_n=1,
+        end_cause="probe",
+        end_code=None,
+        end_sys_error=None,
+        setup_ms=0,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_handles_ping_while_setup_task_runs():
+    """Receive loop answers ping while v2 setup stalls in config."""
+    out, logs = await _run_ping_during_stalled_setup()
+    logs.verify_events(["genesys_recv_ping"])
+    harness.verify_contract_terms(
+        out, expected=dict(pongs=1, opened=0, aborts=0), logs=logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_close_during_setup_cancels_setup_task_before_abort():
+    """Close during setup cancels setup task and aborts before closed."""
+    out, logs = await _run_close_during_stalled_setup()
+    logs.verify_events(["genesys_recv_closed", "genesys_send_closed"])
+    want = dict(opened=0, closed=1, aborts=1, aborted_before_closed=True)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interrupt",
+    [
+        pytest.param(_push_close_frame, id="close"),
+        pytest.param(_drop_1006_socket, id="drop"),
+    ],
+)
+async def test_close_or_drop_during_setup_fail_disconnect_emits_one_end(
+    interrupt,
+):
+    """Close or 1006 drop during setup-fail disconnect emits one call_end."""
+    out, logs = await _run_cancel_during_setup_disconnect(interrupt)
+    logs.verify_events(["call_end"])
+    want = dict(
+        end_n=1,
+        end_cause="setup_error",
+        open_calls=0,
+        unregisters=1,
+        connected=False,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

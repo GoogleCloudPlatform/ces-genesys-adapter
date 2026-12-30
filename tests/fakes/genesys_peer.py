@@ -74,7 +74,9 @@ class FakeGenesysSocket:
         self.state = protocol.State.OPEN
         self.sent: list[str | bytes] = []
         self.violations: list[str] = []
-        self._inbound: asyncio.Queue[str | bytes | None] = asyncio.Queue()
+        self._inbound: asyncio.Queue[str | bytes | BaseException | None] = (
+            asyncio.Queue()
+        )
         self._faults: list[_PeerFault] = []
         self._recv_count = 0
 
@@ -87,6 +89,8 @@ class FakeGenesysSocket:
         if f:
             return _INBOUND[f.kind]
         message = await self._inbound.get()
+        if isinstance(message, BaseException):
+            raise message
         if message is None:
             raise StopAsyncIteration
         self._recv_count += 1
@@ -112,6 +116,11 @@ class FakeGenesysSocket:
         """Closes the socket the way Genesys does after `disconnect`."""
         self.state = protocol.State.CLOSED
         self.push(None)
+
+    def drop(self, err: websockets.exceptions.ConnectionClosed) -> None:
+        """Drops the socket with `err` on the next receive."""
+        self.state = protocol.State.CLOSED
+        self._inbound.put_nowait(err)
 
     def messages(self, message_type: str | None = None) -> list[dict]:
         """Returns the JSON messages sent to Genesys, optionally filtered."""
