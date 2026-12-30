@@ -73,9 +73,11 @@ def _build_session(
         clock=clk,
     )
     sock = genesys_peer.FakeGenesysSocket()
-    link = genesys_ws.GenesysWS(sock, "sess-1")
+    gdeps = genesys_ws.GenesysDeps(detached_tasks=tracker, clock=clk)
+    link = genesys_ws.GenesysWS(sock, "sess-1", deps=gdeps)
     link.client_session_id = "genesys-1"
     session = call_session.CallSession(link, "sess-1", deps=deps)
+    link.call = session
     for step in setup_path:
         assert session.transition_state(step)
     if genesys_closed:
@@ -422,3 +424,115 @@ async def test_mid_call_failure_survives_task_cancellation(log_capture):
     log_capture.verify_events(["call_end"])
     want = _pacer_fail_want(pacer_cancelled=True)
     harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+async def test_fail_mid_call_skips_disconnect_when_genesys_closed(log_capture):
+    """Mid-call fatal failure skips disconnect if caller already closed."""
+    session, _, sock, _ = _build_session(
+        setup_path=(_S.ACTIVE,), genesys_closed=True
+    )
+    await asyncio.wait_for(
+        session._fail_mid_call(base.BackendError(code="1008")), timeout=1.0
+    )
+    log_capture.verify_events(["call_end"])
+    harness.verify_contract_terms(
+        dict(disconnects=len(sock.messages("disconnect")), state=session.state),
+        expected=dict(disconnects=0, state=_S.CLOSED),
+        logs=log_capture,
+    )
+
+
+def _disconnect_summary(
+    session: call_session.CallSession, sock: genesys_peer.FakeGenesysSocket
+) -> dict[str, object]:
+    frames = sock.messages("disconnect")
+    params = frames[0]["parameters"] if frames else {}
+    return dict(
+        state=session.state,
+        reason=params.get("reason"),
+        info=params.get("info"),
+    )
+
+
+def _send_error_summary(
+    session: call_session.CallSession, cap: telemetry.LogCapture
+) -> dict[str, object]:
+    warns = [
+        e
+        for e in cap.events
+        if e.log_type == "genesys_send_error" and e.level == "WARNING"
+    ]
+    return dict(
+        send_errors=len(warns),
+        exc_type=warns[0].record.get("exc_type") if warns else None,
+        canary_in_warn=_CANARY in str(warns[0].record) if warns else False,
+        state=session.state,
+    )
+
+
+def _with_oserror_send(sock: genesys_peer.FakeGenesysSocket) -> None:
+    async def _fail_send(data: str | bytes) -> None:
+        del data
+        raise OSError(_CANARY)
+
+    sock.send = _fail_send
+
+
+@pytest.mark.asyncio
+async def test_v2_pacer_error_routes_to_fatal_backend_error_fixed_info(
+    log_capture,
+):
+    """v2 pacer error routes to fatal teardown with fixed caller info."""
+    session, _, sock, _ = _build_session(setup_path=(_S.ACTIVE,))
+    await asyncio.wait_for(session._on_pacer_error(_CANARY), timeout=1.0)
+    log_capture.verify_events(["call_end"])
+    harness.verify_contract_terms(
+        _disconnect_summary(session, sock),
+        expected=dict(
+            state=_S.CLOSED,
+            reason="error",
+            info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        ),
+        logs=log_capture,
+    )
+    harness.verify_log_absent(log_capture, text=_CANARY)
+
+
+@pytest.mark.asyncio
+async def test_send_failure_disconnect_logs_send_error_exc_type_only(
+    log_capture,
+):
+    """Transport OSError on failure disconnect logs exc_type only."""
+    session, _, sock, _ = _build_session(setup_path=(_S.ACTIVE,))
+    _with_oserror_send(sock)
+    await asyncio.wait_for(
+        session._fail_mid_call(base.BackendError(code="1008")), timeout=1.0
+    )
+    log_capture.verify_events(["genesys_send_error", "call_end"])
+    harness.verify_contract_terms(
+        _send_error_summary(session, log_capture),
+        expected=dict(
+            send_errors=1,
+            exc_type="OSError",
+            canary_in_warn=False,
+            state=_S.CLOSED,
+        ),
+        logs=log_capture,
+    )
+
+
+def test_close_call_second_call_emits_no_duplicate_call_end(log_capture):
+    """Calling `_close_call` twice emits exactly one `call_end` record."""
+    session, _, _, _ = _build_session(setup_path=(_S.ACTIVE, _S.ENDING))
+    record = call_session.CallEndRecord(cause="backend_error", code="1008")
+    session._close_call(record)
+    session._close_call(record)
+    harness.verify_contract_terms(
+        dict(
+            call_ends=len(log_capture.events),
+            state=session.state,
+        ),
+        expected=dict(call_ends=1, state=_S.CLOSED),
+        logs=log_capture,
+    )
