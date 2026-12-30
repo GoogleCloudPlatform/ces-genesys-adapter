@@ -1,0 +1,286 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Contract tests for hangup teardown, setup cancellation, and caps."""
+
+from typing import Any
+
+import pytest
+import websockets
+from websockets import frames as ws_frames
+
+from src import call_session
+from src import pacer
+from src import settings
+from tests.fakes import harness
+
+
+def _drop_err(code: int) -> websockets.exceptions.ConnectionClosed:
+    if code == 1006:
+        return websockets.exceptions.ConnectionClosedError(None, None)
+    rcvd = None if code == 1005 else ws_frames.Close(code, "")
+    return websockets.exceptions.ConnectionClosedOK(rcvd, None)
+
+
+def _has_disc_event(msgs: list[dict[str, Any]]) -> bool:
+    want = settings.settings.disconnect_event_name
+    return any(
+        m.get("realtimeInput", {}).get("event", {}).get("event") == want
+        for m in msgs
+    )
+
+
+async def _open_call(h: harness.AdapterTestHarness):
+    gws = await h.start_v2()
+    await h.exchange(harness.open_frame(), until="opened")
+    return gws, h.ces_server.connections[0]
+
+
+async def _wait_end(h: harness.AdapterTestHarness) -> None:
+    await h.wait_until(
+        lambda: any(e.log_type == "call_end" for e in h.logs.events)
+    )
+
+
+async def _run_genesys_drop(*, code: int, monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_call(h)
+        gws.call.pacer.enqueue(b"\x7f" * 8000)
+        await h.wait_until(lambda: h.genesys.audio_bytes() > 0)
+        before = h.genesys.audio_bytes()
+        h.genesys.drop(_drop_err(code))
+        await _wait_end(h)
+        await ces.wait_for(lambda m: "clientHalfClose" in m)
+        await ces.connection.close(1000, "")
+        await h.wait_until(ces.closed.is_set)
+        await h.clock.sleep(0)
+        out = {
+            **h.call_outcome(),
+            "event": _has_disc_event(ces.received),
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+            "audio_before_nonzero": before > 0,
+            "audio_after": h.genesys.audio_bytes() - before,
+            "queued_after": gws.call.pacer.queued_bytes,
+            "pacer_running": gws.call.pacer.is_running,
+        }
+        return out, h.logs
+
+
+async def _run_close_during_opening():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(h.config_stalled.is_set)
+        await h.exchange(harness.close_frame(), until="closed")
+        await _wait_end(h)
+        await h.clock.sleep(0)
+        out = {
+            **h.call_outcome(),
+            "aborts": h.ces_aborts,
+            "aborted_before_closed": h.aborted_before_closed,
+        }
+        return out, h.logs
+
+
+async def _run_drop_during_opening():
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(h.config_stalled.is_set)
+        h.genesys.drop(_drop_err(1006))
+        await _wait_end(h)
+        await h.clock.sleep(0)
+        out = {**h.call_outcome(), "aborts": h.ces_aborts}
+        return out, h.logs
+
+
+async def _run_tracker_full():
+    h = harness.AdapterTestHarness.ces_default().with_tracker_full(cap=200)
+    async with h:
+        _, ces = await _open_call(h)
+        await h.exchange(harness.close_frame(), until="closed")
+        await h.wait_until(ces.closed.is_set)
+        await _wait_end(h)
+        drops = [
+            e.record.get("cap")
+            for e in h.logs.events
+            if e.log_type == "detached_task_dropped"
+        ]
+        out = {
+            **h.call_outcome(),
+            "drops": drops,
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+        }
+        return out, h.logs
+
+
+async def _run_hangup_half_close_drain():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_call(h)
+        timers_before = h.clock.pending_timers
+        await ces.send({"sessionOutput": {}})
+        await h.wait_until(lambda: h.clock.pending_timers < timers_before)
+        timers_confirmed = h.clock.pending_timers
+        h.genesys.push(harness.close_frame())
+        await ces.wait_for(lambda m: "clientHalfClose" in m)
+        await h.wait_until(lambda: h.clock.pending_timers > timers_confirmed)
+        await h.clock.advance(4.9)
+        open_at_49 = not ces.closed.is_set()
+        await h.clock.advance(0.1)
+        await h.wait_until(ces.closed.is_set)
+        out = {
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+            "open_at_49": open_at_49,
+            "closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [1006, 1000, 1001, 1005])
+async def test_genesys_drop_sends_disconnect_event_finishes_no_closed(
+    code, monkeypatch
+):
+    """Socket drop stops audio, sends event+finish, and omits closed frame."""
+    out, logs = await _run_genesys_drop(code=code, monkeypatch=monkeypatch)
+    logs.verify_events(["call_end"])
+    harness.verify_log_absent(logs, text="genesys_send_closed")
+    want = dict(
+        closed=0,
+        disc_reason=None,
+        disc_info=None,
+        disc_vars=None,
+        end_cause="genesys_drop",
+        end_code=None,
+        end_sys_error=None,
+        event=True,
+        half_close=True,
+        audio_before_nonzero=True,
+        audio_after=0,
+        queued_after=0,
+        pacer_running=False,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_genesys_close_during_opening_cancels_setup_before_abort():
+    """Close during setup cancels setup task and aborts before closed."""
+    out, logs = await _run_close_during_opening()
+    logs.verify_events(["call_end"])
+    want = dict(
+        opened=0,
+        closed=1,
+        end_cause="caller_close",
+        end_code=None,
+        end_sys_error=None,
+        aborts=1,
+        aborted_before_closed=True,
+        warnings=0,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_genesys_drop_during_opening_cancels_setup_before_abort():
+    """Drop during setup cancels setup task and aborts without closed frame."""
+    out, logs = await _run_drop_during_opening()
+    logs.verify_events(["call_end"])
+    harness.verify_log_absent(logs, text="genesys_send_closed")
+    want = dict(
+        opened=0,
+        closed=0,
+        end_cause="genesys_drop",
+        end_code=None,
+        end_sys_error=None,
+        aborts=1,
+        warnings=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_detached_tracker_full_falls_back_to_abort_with_one_warning():
+    """Full detached task tracker aborts immediately with one cap=200 warn."""
+    out, logs = await _run_tracker_full()
+    logs.verify_events(["call_end", "detached_task_dropped"])
+    want = dict(
+        closed=1,
+        end_cause="caller_close",
+        end_code=None,
+        end_sys_error=None,
+        drops=[200],
+        warnings=1,
+        half_close=False,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_finish_sends_half_close_and_drains_on_hangup():
+    """Hangup sends clientHalfClose, stays open at 4.9 s, closes at 5.0 s."""
+    out, logs = await _run_hangup_half_close_drain()
+    want = dict(half_close=True, open_at_49=True, closed=True)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_hangup_cancel_during_closed_send():
+    h = harness.AdapterTestHarness.ces_default().with_slow_genesys_send(
+        "closed"
+    )
+    async with h:
+        gws, ces = await _open_call(h)
+        h.genesys.push(harness.close_frame())
+        await h.wait_until(h.genesys_send_paused.is_set)
+        try:
+            await h.cancel_connection()
+            if gws.call.state is call_session.CallState.CLOSED:
+                await h.wait_until(
+                    lambda: any("clientHalfClose" in m for m in ces.received)
+                )
+                await ces.connection.close(1000, "")
+                await h.wait_until(ces.closed.is_set)
+        finally:
+            h.release_genesys_send()
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state.value,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "event": _has_disc_event(ces.received),
+            "half_close": any("clientHalfClose" in m for m in ces.received),
+            "ces_closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_hangup_cancel_during_closed_send_closes_and_tears_down():
+    """Cancel while closed send is held still closes and finishes backend."""
+    out, logs = await _run_hangup_cancel_during_closed_send()
+    logs.verify_events(["call_end"])
+    want = dict(
+        state="closed",
+        end_n=1,
+        end_cause="caller_close",
+        open_calls=0,
+        unregisters=1,
+        event=True,
+        half_close=True,
+        ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

@@ -258,9 +258,36 @@ class GenesysWS:
                 {"code": code, "reason": reason, "exc": str(err)},
             ),
         )
-        if self.call and self.call.is_connected():
+        if not self._is_v2_mode() and self.call and self.call.is_connected():
             await self.send_disconnect(
                 "error", info=f"Genesys WS ConnectionClosedError: {err}"
+            )
+
+    async def _teardown_v2_drop(self) -> None:
+        """Cancels any in-flight setup task then runs v2 drop hangup."""
+        await self._cancel_setup_task()
+        if self.call is not None:
+            await self.call.hangup(send_closed=False)
+
+    def _schedule_drop_teardown(self) -> None:
+        """Triggers background hangup when the client socket finishes."""
+        if not self.disconnect_initiated:
+            logger.info(
+                "Abrupt client disconnect detected. Triggering graceful"
+                " teardown in background.",
+                extra=self._log_extra("genesys_abrupt_teardown"),
+            )
+            self.disconnect_initiated = True
+            coro = (
+                self._teardown_v2_drop()
+                if self._is_v2_mode()
+                else self.call.hangup()
+            )
+            self._teardown_task = _create_detached_task(coro)
+            return
+        if self._is_v2_mode() and self.call is not None:
+            self._teardown_task = _create_detached_task(
+                self._teardown_v2_drop()
             )
 
     def _on_connection_finished(self) -> None:
@@ -271,15 +298,6 @@ class GenesysWS:
         if self.is_probe:
             self._log_probe_call_end()
             return
-        if (
-            self._is_v2_mode()
-            and self._setup_task is not None
-            and not self._setup_task.done()
-        ):
-            self._teardown_task = _create_detached_task(
-                self._cancel_setup_task()
-            )
-            return
         self._cleanup_non_probe_finish()
 
     def _cleanup_non_probe_finish(self) -> None:
@@ -289,14 +307,7 @@ class GenesysWS:
                 " connection loop.",
                 extra=self._log_extra("genesys_teardown_running"),
             )
-        if not self.disconnect_initiated:
-            logger.info(
-                "Abrupt client disconnect detected. Triggering graceful"
-                " teardown in background.",
-                extra=self._log_extra("genesys_abrupt_teardown"),
-            )
-            self.disconnect_initiated = True
-            self._teardown_task = _create_detached_task(self.call.hangup())
+        self._schedule_drop_teardown()
 
     async def handle_text_message(self, message: str) -> None:
         """Handles one AudioHook text message.
@@ -452,7 +463,7 @@ class GenesysWS:
                 self._setup_task = None
 
     def _on_setup_task_done(self, task: asyncio.Task[None]) -> None:
-        """Retrieves unexpected setup task exceptions and logs exc_type only."""
+        """Logs unexpected setup errors by exc_type and fails setup closed."""
         if task.cancelled():
             return
         exc = task.exception()
@@ -464,6 +475,28 @@ class GenesysWS:
                 "genesys_error", {"exc_type": type(exc).__name__}
             ),
         )
+        if (
+            self.call is not None
+            and self.call.state is call_session.CallState.OPENING
+        ):
+            _create_detached_task(self._fail_closed_setup_disconnect())
+
+    async def _fail_closed_setup_disconnect(self) -> None:
+        """Sends fixed setup-failure disconnect after an unexpected error."""
+        if (
+            self.call is None
+            or self.call.state is not call_session.CallState.OPENING
+        ):
+            return
+        try:
+            await self.send_disconnect("error", info=base.INFO_SETUP_FAILED)
+        except (OSError, RuntimeError, TimeoutError) as err:
+            logger.warning(
+                "Failed sending setup-failure disconnect to Genesys",
+                extra=self._log_extra(
+                    "genesys_send_error", {"exc_type": type(err).__name__}
+                ),
+            )
 
     async def _cancel_setup_task(self) -> None:
         """Cancels and awaits an in-flight setup task before backend abort."""
@@ -679,20 +712,36 @@ class GenesysWS:
         await self.send_closed()
         self._log_probe_call_end()
 
-    async def _on_close(self) -> None:
-        logger.info(
-            "Received 'close' message from Genesys",
-            extra=self._log_extra("genesys_recv_closed"),
-        )
+    async def _on_close_v2(self) -> None:
+        """Routes v2 Genesys `close` so `CallSession` owns `closed`."""
+        self.disconnect_initiated = True
         if self.is_probe:
             await self._finish_probe_close()
             return
         await self._cancel_setup_task()
+        if self.call is not None:
+            await self.call.hangup(send_closed=True)
+
+    async def _on_close_legacy(self) -> None:
+        """Handles legacy Genesys `close` until v2 switchover."""
+        if self.is_probe:
+            await self._finish_probe_close()
+            return
         await self.call.stop_audio()
         if not self.disconnect_initiated:
             self.disconnect_initiated = True
             self._teardown_task = _create_detached_task(self.call.hangup())
         await self.send_closed()
+
+    async def _on_close(self) -> None:
+        logger.info(
+            "Received 'close' message from Genesys",
+            extra=self._log_extra("genesys_recv_closed"),
+        )
+        if self._is_v2_mode():
+            await self._on_close_v2()
+            return
+        await self._on_close_legacy()
 
     @staticmethod
     def _build_disconnect_params(

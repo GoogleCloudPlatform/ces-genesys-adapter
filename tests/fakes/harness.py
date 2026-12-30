@@ -277,6 +277,12 @@ class AdapterTestHarness:
             lambda: len(self.genesys.messages(until)) > before, step_s=step_s
         )
 
+    async def cancel_connection(self) -> None:
+        """Cancels and awaits the active Genesys connection handler task."""
+        task = self._tasks[-1]
+        task.cancel()
+        await asyncio.wait((task,))
+
     def with_log_sink(self, sink: TextIO) -> "AdapterTestHarness":
         """Configures the failure-dump output stream during arrange."""
         self._require_arrange()

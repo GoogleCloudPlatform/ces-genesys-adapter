@@ -1252,12 +1252,89 @@ class CallSession:
             delay_s = started + frames * SILENCE_FRAME_S - loop.time()
             await asyncio.sleep(max(0.0, delay_s))
 
-    async def hangup(self) -> None:
-        """Ends the call after the caller hung up or the socket dropped.
+    async def _cancel_tasks_for_hangup(self) -> None:
+        """Cancels setup, duration, silence, and listener tasks."""
+        await _cancel_tasks(
+            (
+                self._teardown.setup_task,
+                self._teardown.duration_task,
+                self._silence_task,
+                self._listen_task,
+            )
+        )
 
-        Sends the disconnect event, waits up to `HANGUP_WRAPUP_TIMEOUT_S`
-        for the backend to finish its turn, then closes.
+    async def _submit_detached_teardown(
+        self, coro: Coroutine[Any, Any, None], *, name: str
+    ) -> None:
+        """Submits teardown to tracker, falling back to `abort()` at cap."""
+        tracker = self._detached_tasks
+        if tracker is not None and tracker.try_submit(coro, name=name):
+            return
+        coro.close()
+        cap = (
+            tracker.cap
+            if tracker is not None
+            else detached_tasks_lib.DEFAULT_DETACHED_TASK_CAP
+        )
+        self._log_detached_task_dropped(cap)
+        await self._backend.abort()
+
+    def _log_detached_task_dropped(self, cap: int) -> None:
+        """Emits `detached_task_dropped` WARNING when tracker cap is full."""
+        logger.warning(
+            "Detached task cap reached; falling back to backend abort.",
+            extra=self.log_extra("detached_task_dropped", {"cap": cap}),
+        )
+
+    async def _send_closed_if_requested(self, send_closed: bool) -> None:
+        """Acknowledges caller `close` frame when not an abrupt socket drop."""
+        if send_closed:
+            await self._genesys.send_closed()
+
+    async def _run_hangup_backend_teardown(self) -> None:
+        """Sends disconnect event and finishes backend in a detached task."""
+        event_name = settings.settings.disconnect_event_name
+        aborted = False
+        try:
+            await self._backend.send_event(event_name)
+        except asyncio.CancelledError:
+            aborted = True
+            await self._backend.abort()
+            raise
+        except (
+            base.BackendSendError,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ) as err:
+            logger.error(
+                "Failed to send disconnect event during hangup teardown.",
+                extra=self.log_extra(
+                    "detached_task_error",
+                    {
+                        "task_name": "hangup_finish",
+                        "exc_type": type(err).__name__,
+                    },
+                ),
+            )
+        finally:
+            if not aborted:
+                await self._backend.finish()
+
+    async def hangup(self, *, send_closed: bool = True) -> None:
+        """Ends call on caller close/drop; idempotent, preserves ENDING.
+
+        Contract: inputs `send_closed`; outputs None; allowed paths
+        `OPENING|ACTIVE|ROLLING -> HANGING_UP -> CLOSED` (or preserves
+        `ENDING`); effects stops pacer, optional `closed`, unregisters,
+        single `call_end` (`caller_close`|`genesys_drop`), and `abort()`
+        (from OPENING or tracker cap) or detached `send_event`+`finish()`;
+        idempotent; errors none.
         """
+        if self._is_v2():
+            await self._hangup_v2(send_closed)
+            return
         logger.info(
             "Signalling CES and waiting up to %ss for session to end...",
             HANGUP_WRAPUP_TIMEOUT_S,
@@ -1275,6 +1352,45 @@ class CallSession:
             extra=self.log_extra("genesys_close_cesHandler_force"),
         )
         await self.close()
+
+    async def _hangup_v2(self, send_closed: bool) -> None:
+        """Atomically claims HANGING_UP, stops audio, and schedules teardown."""
+        send_ack, was_opening, won_hangup = self._claim_hangup(send_closed)
+        if not won_hangup:
+            await self._ack_hangup(send_ack)
+            return
+        cause = "caller_close" if send_closed else "genesys_drop"
+        # The call closes even if this task is cancelled meanwhile.
+        try:
+            await self._ack_hangup(send_ack)
+            await self._cancel_tasks_for_hangup()
+        finally:
+            await self._finish_hangup(cause, was_opening=was_opening)
+
+    async def _ack_hangup(self, send_ack: bool) -> None:
+        """Stops outbound audio, then acknowledges the caller's `close`."""
+        await self.stop_audio()
+        if send_ack:
+            await self._send_closed_if_requested(send_ack)
+
+    def _claim_hangup(self, send_closed: bool) -> tuple[bool, bool, bool]:
+        """Marks Genesys closed and atomically claims HANGING_UP ownership."""
+        send_ack = send_closed and not self._teardown.genesys_closed.is_set()
+        self._teardown.genesys_closed.set()
+        was_opening = self._state is CallState.OPENING
+        won_hangup = self.transition_state(CallState.HANGING_UP)
+        return send_ack, was_opening, won_hangup
+
+    async def _finish_hangup(self, cause: str, *, was_opening: bool) -> None:
+        """Closes hangup state, emits `call_end`, and aborts or finishes."""
+        record = CallEndRecord(cause=cause)
+        if was_opening:
+            await self._finalize_aborted_call(record)
+            return
+        self._close_call(record)
+        await self._submit_detached_teardown(
+            self._run_hangup_backend_teardown(), name="hangup_finish"
+        )
 
     async def _signal_disconnect_and_wait(self) -> None:
         event_name = settings.settings.disconnect_event_name
