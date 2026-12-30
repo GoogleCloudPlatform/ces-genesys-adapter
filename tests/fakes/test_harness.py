@@ -482,3 +482,13 @@ async def test_missing_call_end_milestone_fails_step_contract(sink):
     err, dumps = await _run_agent_end_mutant(sink, mutant="drop_end")
     assert "logs ['call_end'] not in " in (err or "")
     assert dumps == 1
+
+
+@pytest.mark.asyncio
+async def test_start_concurrent_call_requires_start_v2_first(sink):
+    """start_concurrent_call fails loudly if called before start_v2."""
+    async with AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ) as h:
+        with pytest.raises(RuntimeError, match="start_v2"):
+            await h.start_concurrent_call("peer-1")

@@ -3012,3 +3012,172 @@ async def test_agent_end_during_rollover_cancels_rollover_and_finishes(
         records=[("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _trigger_barge_in_while_rolling(
+    h: harness.AdapterTestHarness, gws, gate: asyncio.Event
+) -> dict[str, object]:
+    ces0 = h.ces_server.connections[0]
+    epoch_before = gws.call.pacer.epoch
+    await gws.call.send_audio(b"\xaa" * 800)
+    await gws.call.send_dtmf("3")
+    await ces0.send({"interruptionSignal": {"bargeIn": True}})
+    await h.wait_until(lambda: gws.call.pacer.epoch > epoch_before)
+    barge_while_rolling = len(h.genesys.messages("event"))
+    gate.set()
+    await h.wait_until(lambda: gws.call.state.value == "active", step_s=0.05)
+    ces1 = h.ces_server.connections[1]
+    return dict(
+        barge_while_rolling=barge_while_rolling,
+        epoch_bumped=gws.call.pacer.epoch > epoch_before,
+        items=_input_items(ces1.received),
+        state=gws.call.state.value,
+    )
+
+
+async def _run_barge_in_while_rolling():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(
+            script=_confirm_script(
+                repl_frame={"sessionOutput": {"turnCompleted": True}}
+            )
+        )
+    ) as h:
+        gws = await _open_confirmed_goaway(h, gate, started)
+        return await _trigger_barge_in_while_rolling(h, gws, gate), h.logs
+
+
+@pytest.mark.asyncio
+async def test_old_socket_barge_in_while_rolling_purges_and_keeps_buffer():
+    """Old-socket barge-in while ROLLING purges pacer and keeps caller input."""
+    out, logs = await asyncio.wait_for(_run_barge_in_while_rolling(), 5.0)
+    logs.verify_events(["ces_recv_interruption_clear", "ces_goaway_rollover"])
+    want = dict(
+        barge_while_rolling=1,
+        epoch_bumped=True,
+        items=[("audio", b"\xaa" * 800), ("dtmf", "3")],
+        state="active",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _concurrent_isolation_script(
+    index: int, ces: ces_server.FakeCesConnection
+):
+    await ces.wait_for(lambda m: "config" in m)
+    if index in (0, 1):
+        await ces.send_audio(160)
+        await ces.closed.wait()
+        return
+    await ces.connection.close(1008, "policy")
+
+
+def _gate_third_connect(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    async def connect(uri: str, **kwargs):
+        if h.connect_calls == 2:
+            started.set()
+            await gate.wait()
+        return await h.ces_connect(uri, **kwargs)
+
+    return connect
+
+
+async def _open_two_concurrent_calls(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws_a = await h.start_v2(connect=_gate_third_connect(h, gate, started))
+    await h.exchange(harness.open_frame(conv_id="conv-a"), until="opened")
+    await h.wait_until(lambda: gws_a.call._backend._active.confirmed)
+    peer_b = await h.start_concurrent_call("adapter-2")
+    peer_b.genesys.push(harness.open_frame(conv_id="conv-b"))
+    await h.wait_until(lambda: len(peer_b.genesys.messages("opened")) == 1)
+    await h.wait_until(lambda: peer_b.gws.call._backend._active.confirmed)
+    return gws_a, peer_b
+
+
+async def _fault_call_a_during_rollover(
+    h: harness.AdapterTestHarness,
+    gws_a,
+    peer_b: harness.PeerCall,
+) -> int:
+    await h.ces_server.connections[0].send(
+        {"interruptionSignal": {"bargeIn": True}}
+    )
+    await gws_a.call.send_audio(b"\xaa" * 80800)
+    return peer_b.gws.call._rolling_buffer.buffered_bytes
+
+
+async def _verify_and_close_call_b(
+    h: harness.AdapterTestHarness, peer_b: harness.PeerCall, b_epoch: int
+) -> dict[str, object]:
+    ces_b = h.ces_server.connections[1]
+    await peer_b.gws.call.send_audio(b"\xbb" * 320)
+    await h.wait_until(
+        lambda: any(
+            "audio" in m.get("realtimeInput", {}) for m in ces_b.received
+        )
+    )
+    snap = dict(
+        b_state=peer_b.gws.call.state.value,
+        b_epoch_unchanged=peer_b.gws.call.pacer.epoch == b_epoch,
+        b_barge_events=len(peer_b.genesys.messages("event")),
+        b_disc=len(peer_b.genesys.messages("disconnect")),
+        b_rolling_bytes=peer_b.gws.call._rolling_buffer.buffered_bytes,
+        b_kept_bytes=peer_b.gws.call._backend._kept_input.buffered_bytes,
+        b_items=_input_items(ces_b.received),
+    )
+    peer_b.genesys.push(harness.close_frame())
+    await h.wait_until(lambda: len(peer_b.genesys.messages("closed")) == 1)
+    await h.wait_until(ces_b.closed.is_set, step_s=0.5)
+    return snap
+
+
+async def _run_concurrent_call_isolation():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(script=_concurrent_isolation_script)
+    ) as h:
+        gws_a, peer_b = await _open_two_concurrent_calls(h, gate, started)
+        b_epoch = peer_b.gws.call.pacer.epoch
+        await h.trigger_goaway(0)
+        await asyncio.wait_for(started.wait(), 2.0)
+        b_rolling_mid = await _fault_call_a_during_rollover(h, gws_a, peer_b)
+        gate.set()
+        await h.wait_until(
+            lambda: gws_a.call.state.value == "closed", step_s=0.05
+        )
+        b_snap = await _verify_and_close_call_b(h, peer_b, b_epoch)
+        return (
+            dict(
+                a_state=gws_a.call.state.value,
+                b_rolling_mid=b_rolling_mid,
+                distinct_sessions=(
+                    gws_a.call.ces_session_id != peer_b.gws.call.ces_session_id
+                ),
+                **b_snap,
+            ),
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_isolate_sessions_buffers_and_teardown():
+    """Faults, barge-in, and overflow on call A mutate zero state on call B."""
+    out, logs = await asyncio.wait_for(_run_concurrent_call_isolation(), 5.0)
+    logs.verify_events(["ces_recv_goaway", "input_buffer_dropped", "call_end"])
+    want = dict(
+        a_state="closed",
+        b_rolling_mid=0,
+        distinct_sessions=True,
+        b_state="active",
+        b_epoch_unchanged=True,
+        b_barge_events=0,
+        b_disc=0,
+        b_rolling_bytes=0,
+        b_kept_bytes=0,
+        b_items=[("audio", b"\xbb" * 320)],
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

@@ -2492,3 +2492,92 @@ async def test_fail_mid_call_skips_disc_and_rollover_cancel_before_drain():
         ),
     )
     harness.verify_contract_terms(out, expected=want)
+
+
+async def _wait_first_repl_audio(h: harness.AdapterTestHarness) -> None:
+    await h.wait_until(lambda: len(h.ces_server.connections) >= 2)
+    await h.ces_server.connections[1].wait_for(
+        lambda m: "audio" in m.get("realtimeInput", {})
+    )
+
+
+async def _start_gated_flush(h: harness.AdapterTestHarness, *, chunk: bytes):
+    gate, started = asyncio.Event(), asyncio.Event()
+    gws = await h.start_v2(connect=_stall_second_connect(h, gate, started))
+    await h.exchange(harness.open_frame(), until="opened")
+    await h.trigger_goaway(0)
+    await asyncio.wait_for(started.wait(), 2.0)
+    await gws.call.send_audio(chunk)
+    gate.set()
+    await _wait_first_repl_audio(h)
+    return gws
+
+
+async def _run_same_tick_cancel_vs_retry() -> dict[str, object]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await _start_gated_flush(h, chunk=b"\x01" * 1600)
+        connects_before = h.connect_calls
+        rtask = gws.call._rollover_state.task
+        gws.call._enqueue_rollover(base.Outcome.RESTART)
+        rtask.cancel()
+        await gws.call.hangup(send_closed=True)
+        return dict(
+            state=gws.call.state,
+            rtask_cancelled=rtask.cancelled(),
+            extra_connects=h.connect_calls - connects_before,
+            end_cause=h.call_outcome()["end_cause"],
+            rolling_bytes=gws.call._rolling_buffer.buffered_bytes,
+        )
+
+
+async def _run_tail_appended_on_flush_tick() -> dict[str, object]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await _start_gated_flush(h, chunk=b"\xdd" * 160)
+        state_at_append = gws.call.state
+        await gws.call.send_audio(b"\xee" * 160)
+        await h.wait_until(lambda: gws.call.state is _S.ACTIVE, step_s=0.05)
+        return dict(
+            state_at_append=state_at_append,
+            state=gws.call.state,
+            audio_cnt=sum(
+                1
+                for m in h.ces_server.connections[1].received
+                if "audio" in m.get("realtimeInput", {})
+            ),
+            rolling_bytes=gws.call._rolling_buffer.buffered_bytes,
+        )
+
+
+_FLUSH_CANCEL_AND_TAIL_CASES = [
+    pytest.param(
+        _run_same_tick_cancel_vs_retry,
+        dict(
+            state=_S.CLOSED,
+            rtask_cancelled=True,
+            extra_connects=0,
+            end_cause="caller_close",
+            rolling_bytes=0,
+        ),
+        id="external_cancel_beats_retry",
+    ),
+    pytest.param(
+        _run_tail_appended_on_flush_tick,
+        dict(
+            state_at_append=_S.ROLLING,
+            state=_S.ACTIVE,
+            audio_cnt=2,
+            rolling_bytes=0,
+        ),
+        id="tail_appended_mid_flush_drains",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner,want", _FLUSH_CANCEL_AND_TAIL_CASES)
+async def test_rollover_external_cancel_beats_mid_flush_retry_drains_tail(
+    runner, want
+):
+    """External cancel beats mid-flush retry; tail drains before ACTIVE."""
+    out = await asyncio.wait_for(runner(), 5.0)
+    harness.verify_contract_terms(out, expected=want)
