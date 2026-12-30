@@ -474,6 +474,19 @@ def _extract_end_session(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return end if isinstance(end, Mapping) else None
 
 
+def _build_ces_config(prepared: _PreparedSession) -> dict[str, Any]:
+    """Builds CES BidiRunSession config without historicalContexts."""
+    audio = {"audioEncoding": "MULAW", "sampleRateHertz": 8000}
+    cfg: dict[str, Any] = {
+        "session": prepared.session_name,
+        "inputAudioConfig": dict(audio),
+        "outputAudioConfig": dict(audio),
+    }
+    if prepared.deployment_id:
+        cfg["deployment"] = prepared.deployment_id
+    return {"config": cfg}
+
+
 def is_transient_open_error(err: Exception) -> bool:
     """Returns whether a connect or setup failure is worth retrying.
 
@@ -823,19 +836,20 @@ class CesWebSocketBackend:
 
     async def open(
         self,
-        start: base.SessionStart,
+        start: base.SessionStart | None = None,
         *,
+        deadline: float | None = None,
         rehydration_payload: str | None = None,
     ) -> None:
-        """Connects and sends config, variables and the kickstart turn.
+        """Opens transport and configures session before `deadline`.
 
-        Args:
-          start: Session parameters.
-          rehydration_payload: If set, sent as a `historicalContexts` chunk.
-
-        Raises:
-          BackendOpenError: The connection or setup failed.
+        Contract: in=deadline (or legacy start); out=None; state=_active,
+        _flags, _websocket; effects=CES connect/setup + reader/quiet tasks;
+        idempotency=non-idemp; errors=BackendOpenError, CancelledError.
         """
+        if start is None:
+            await self._open_with_deadline(deadline)
+            return
         self._session_name = f"{start.agent_id}/sessions/{start.session_id}"
         location = location_from_agent_id(start.agent_id)
         if location is None:
@@ -862,6 +876,29 @@ class CesWebSocketBackend:
                 str(err), retryable=is_transient_open_error(err)
             ) from err
 
+    async def _open_with_deadline(self, deadline: float | None) -> None:
+        """Connects first socket, sends setup, starts reader and quiet timer."""
+        prepared, url = self._prepared_target()
+        timeout_s = self._attempt_timeout(deadline)
+        try:
+            socket = await self._open_bounded_socket(
+                url,
+                lambda ws: self._send_first_setup_frames(ws, prepared),
+                timeout_s,
+            )
+        except websockets.exceptions.ConnectionClosed as err:
+            self._log_close_raw(*_close_code_from_error(err))
+            raise _first_socket_close_to_open_error(err) from err
+        self._activate_first_slot(socket)
+
+    def _prepared_target(self) -> tuple[_PreparedSession, str]:
+        """Returns validated `(prepared, url)` or fails fast before auth."""
+        if self._prepared is None:
+            raise base.BackendOpenError(base.INFO_SETUP_FAILED, retryable=False)
+        url = f"{self._base_url}{self._prepared.location}"
+        _validate_ces_url(url)
+        return self._prepared, url
+
     def _activate_first_slot(self, socket: CesTransport) -> None:
         """Registers `socket` as unconfirmed first slot and starts tasks."""
         slot = _SocketSlot(socket=socket, role=_SocketRole.FIRST)
@@ -870,6 +907,117 @@ class CesWebSocketBackend:
         self._flags.end_session_received = False
         self._active = slot
         self._start_slot(slot)
+
+    def _attempt_timeout(self, deadline: float | None) -> float:
+        """Returns `min(1.0 s, budget_left)` for one setup/rollover attempt."""
+        if deadline is None:
+            return SETUP_ATTEMPT_TIMEOUT_S
+        return min(SETUP_ATTEMPT_TIMEOUT_S, deadline - self._clock.now())
+
+    async def _open_bounded_socket(
+        self,
+        url: str,
+        setup_fn: Callable[[CesTransport], Awaitable[None]],
+        timeout_s: float,
+    ) -> CesTransport:
+        """Runs bounded connect + `setup_fn`, aborting transport on any err."""
+        holder: list[CesTransport] = []
+        try:
+            return await _await_with_clock_timeout(
+                self._connect_and_configure(url, setup_fn, holder),
+                timeout_s,
+                self._clock,
+            )
+        except (
+            asyncio.CancelledError,
+            base.BackendOpenError,
+            websockets.exceptions.ConnectionClosed,
+        ):
+            self._abort_if_present(holder)
+            raise
+        except Exception as err:
+            self._abort_if_present(holder)
+            raise self._classify_open_error_checked(err) from err
+
+    async def _connect_and_configure(
+        self,
+        url: str,
+        setup_fn: Callable[[CesTransport], Awaitable[None]],
+        holder: list[CesTransport],
+    ) -> CesTransport:
+        """Connects transport, records it in `holder`, and runs `setup_fn`."""
+        socket = await self._connect_transport(url)
+        holder.append(socket)
+        await setup_fn(socket)
+        return socket
+
+    @staticmethod
+    def _abort_if_present(holder: list[CesTransport]) -> None:
+        """Aborts any socket captured in `holder` on timeout/cancel/error."""
+        if holder:
+            _abort_transport(holder[0])
+
+    def _classify_open_error_checked(
+        self, err: Exception
+    ) -> base.BackendOpenError:
+        """Classifies `err` into `BackendOpenError`, rejecting bad types."""
+        mapped = self._classify_open_error(err)
+        if not isinstance(mapped, base.BackendOpenError):
+            raise TypeError(
+                "Open error classifier must return BackendOpenError"
+            )
+        return mapped
+
+    async def _fetch_auth_headers(self) -> dict[str, str]:
+        """Fetches fresh project ID and bearer token for CES handshake."""
+        client = self._auth_client or auth.auth_provider
+        try:
+            proj, tok = await client.get_project_id(), await client.get_token()
+        except TimeoutError as err:
+            raise _AuthFetchError(is_timeout=True) from err
+        except Exception as err:
+            raise _AuthFetchError(is_timeout=False) from err
+        return {"Authorization": f"Bearer {tok}", "X-Goog-User-Project": proj}
+
+    async def _connect_transport(self, url: str) -> CesTransport:
+        """Fetches fresh auth headers and opens a pinned CES WebSocket."""
+        headers = await self._fetch_auth_headers()
+        dial = self._connect_fn or websockets.connect
+        self._log(logging.INFO, "ces_connect", {"url": url})
+        return await dial(
+            url,
+            additional_headers=headers,
+            max_size=_MAX_MESSAGE_BYTES,
+            close_timeout=CLOSE_TIMEOUT_S,
+            ping_interval=KEEPALIVE_INTERVAL_S,
+            ping_timeout=KEEPALIVE_TIMEOUT_S,
+        )
+
+    async def _send_setup_frame(
+        self, socket: CesTransport, payload: Mapping[str, Any], log_type: str
+    ) -> None:
+        """Sends one JSON setup frame and logs its redacted payload."""
+        await socket.send(json.dumps(payload))
+        self._log(
+            logging.INFO, log_type, {"data": redaction.redact(dict(payload))}
+        )
+
+    async def _send_first_setup_frames(
+        self, socket: CesTransport, prepared: _PreparedSession
+    ) -> None:
+        """Sends initial `config`, optional `variables`, and kickstart frame."""
+        await self._send_setup_frame(
+            socket, _build_ces_config(prepared), "ces_send_config"
+        )
+        if prepared.variables:
+            msg = {"realtimeInput": {"variables": dict(prepared.variables)}}
+            await self._send_setup_frame(socket, msg, "ces_send_variables")
+        if prepared.initial_message:
+            msg = {"realtimeInput": {"text": prepared.initial_message}}
+            await self._send_setup_frame(socket, msg, "ces_send_kickstart_text")
+        else:
+            msg = {"realtimeInput": {"event": {"event": "session_start"}}}
+            await self._send_setup_frame(socket, msg, "ces_send_session_start")
 
     def _start_slot(self, slot: _SocketSlot) -> None:
         """Starts background reader and 2.0 s quiet-confirmation tasks."""

@@ -634,6 +634,7 @@ async def _run_short_stall_burst(count: int):
 
     async def script(idx: int, ces: ces_server.FakeCesConnection) -> None:
         del idx
+        await ces.wait_for(lambda m: "realtimeInput" in m)
         for i in range(count):
             b64 = base64.b64encode(i.to_bytes(2, "big")).decode("ascii")
             await ces.send({"sessionOutput": {"audio": b64}})
@@ -643,14 +644,19 @@ async def _run_short_stall_burst(count: int):
         pong_done.set()
 
     async with ces_server.FakeCesServer(script) as srv:
-        be = ces_websocket.CesWebSocketBackend(_log_extra, srv.base_url)
-        ws = await websockets.connect(
-            f"{srv.base_url}us",
-            close_timeout=ces_websocket.CLOSE_TIMEOUT_S,
-            ping_interval=ces_websocket.KEEPALIVE_INTERVAL_S,
-            ping_timeout=ces_websocket.KEEPALIVE_TIMEOUT_S,
+        deps = ces_websocket.CesBackendDeps(
+            auth_client=ces_server.FakeCesAuthClient()
         )
-        be._activate_first_slot(ws)
+        be = ces_websocket.CesWebSocketBackend(
+            _log_extra, srv.base_url, deps=deps
+        )
+        be.prepare(
+            base.SessionStart(
+                session_id="s1", input_variables={"_deployment_id": _DEPLOY}
+            )
+        )
+        await be.open(deadline=None)
+        ws = be._active.socket
         try:
             clk = fake_clock.FakeClock()
             await asyncio.wait_for(sent_all.wait(), 2.0)
@@ -837,6 +843,90 @@ async def test_confirmed_1006_emits_restart_warn_once_then_fatal():
         "1006", None, True, base.INFO_SESSION_ENDED_UNEXPECTEDLY, _FA
     )
     assert not connected
+
+
+async def _open_fake_transport(
+    transport: ces_server.FakeCesTransport,
+) -> tuple[ces_websocket.CesWebSocketBackend, fake_clock.FakeClock]:
+    clk = fake_clock.FakeClock()
+
+    async def dial(uri: str, **kwargs):
+        del uri, kwargs
+        return transport
+
+    deps = ces_websocket.CesBackendDeps(
+        connect=dial, auth_client=ces_server.FakeCesAuthClient(), clock=clk
+    )
+    be = ces_websocket.CesWebSocketBackend(_log_extra, deps=deps)
+    be.prepare(
+        base.SessionStart(
+            session_id="s1", input_variables={"_deployment_id": _DEPLOY}
+        )
+    )
+    await be.open(deadline=None)
+    return be, clk
+
+
+async def _run_stalled_open_attempt(
+    *, deadline: float | None, expected_s: float
+):
+    async def hang_setup(msg: str | bytes) -> None:
+        del msg
+        await asyncio.Event().wait()
+
+    tr = ces_server.FakeCesTransport(on_send=hang_setup)
+    clk = fake_clock.FakeClock()
+
+    async def dial(uri: str, **kwargs):
+        del uri, kwargs
+        return tr
+
+    deps = ces_websocket.CesBackendDeps(
+        connect=dial, auth_client=ces_server.FakeCesAuthClient(), clock=clk
+    )
+    be = ces_websocket.CesWebSocketBackend(_log_extra, deps=deps)
+    be.prepare(
+        base.SessionStart(
+            session_id="s1", input_variables={"_deployment_id": _DEPLOY}
+        )
+    )
+    task = asyncio.create_task(be.open(deadline=deadline))
+    await clk.advance(expected_s)
+    err = None
+    try:
+        await asyncio.wait_for(task, 2.0)
+    except base.BackendOpenError as caught:
+        err = caught
+    state = {
+        "aborted": tr.transport.aborted,
+        "connected": be.is_connected(),
+        "now": clk.now(),
+        "timers": clk.pending_timers,
+    }
+    return err, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deadline", "expected_s"), [(None, 1.0), (0.4, 0.4)])
+async def test_open_stalled_in_setup_aborts_at_attempt_cap(
+    deadline, expected_s
+):
+    """Setup stalled past min(1.0 s, budget) aborts with DEADLINE_EXCEEDED."""
+    err, state = await asyncio.wait_for(
+        _run_stalled_open_attempt(deadline=deadline, expected_s=expected_s), 5.0
+    )
+    assert vars(err) == _open_spec(
+        retryable=True, code="DEADLINE_EXCEEDED", is_availability_error=True
+    )
+    harness.verify_contract_terms(
+        state,
+        expected={
+            "aborted": True,
+            "connected": False,
+            "now": expected_s,
+            "timers": 0,
+        },
+    )
 
 
 if __name__ == "__main__":
