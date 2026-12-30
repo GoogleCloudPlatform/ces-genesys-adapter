@@ -235,6 +235,13 @@ def _validate_ces_url(url: str) -> None:
         )
 
 
+def _abort_transport(socket: Any) -> None:
+    """Drops the underlying TCP transport immediately without close wait."""
+    transport = getattr(socket, "transport", None)
+    if transport is not None and hasattr(transport, "abort"):
+        transport.abort()
+
+
 async def _cancel_tasks(tasks: list[asyncio.Task[Any]]) -> None:
     """Cancels all live non-current tasks and awaits them without raising."""
     current = asyncio.current_task()
@@ -855,6 +862,188 @@ class CesWebSocketBackend:
                 str(err), retryable=is_transient_open_error(err)
             ) from err
 
+    def _activate_first_slot(self, socket: CesTransport) -> None:
+        """Registers `socket` as unconfirmed first slot and starts tasks."""
+        slot = _SocketSlot(socket=socket, role=_SocketRole.FIRST)
+        self._flags.v2_started = True
+        self._flags.closing = False
+        self._flags.end_session_received = False
+        self._active = slot
+        self._start_slot(slot)
+
+    def _start_slot(self, slot: _SocketSlot) -> None:
+        """Starts background reader and 2.0 s quiet-confirmation tasks."""
+        slot.reader_task = asyncio.create_task(self._reader_loop(slot))
+        slot.quiet_task = asyncio.create_task(self._quiet_confirm_timer(slot))
+
+    async def _quiet_confirm_timer(self, slot: _SocketSlot) -> None:
+        """Confirms `slot` if 2.0 s elapse with no frame, close, or error."""
+        try:
+            await self._clock.sleep(CONFIRM_QUIET_WINDOW_S)
+        except asyncio.CancelledError:
+            return
+        self._confirm_slot(slot)
+
+    def _confirm_slot(self, slot: _SocketSlot) -> None:
+        """Atomically confirms `slot` and cancels its quiet timer."""
+        if not slot.mark_confirmed():
+            return
+        self._cancel_quiet_nowait(slot)
+
+    @staticmethod
+    def _cancel_quiet_nowait(slot: _SocketSlot) -> None:
+        """Cancels `slot.quiet_task` unless it is the current task."""
+        task = slot.quiet_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _reader_loop(self, slot: _SocketSlot) -> None:
+        """Reads frames from `slot` into the bounded 256-item receive queue."""
+        try:
+            await self._read_slot_frames(slot)
+        except asyncio.CancelledError:
+            self._cancel_quiet_nowait(slot)
+            raise
+        except websockets.exceptions.ConnectionClosed as err:
+            await self._on_reader_closed(slot, err)
+        except Exception:  # pylint: disable=broad-exception-caught
+            await self._on_reader_unexpected_error(slot)
+
+    async def _read_slot_frames(self, slot: _SocketSlot) -> None:
+        """Loops on `slot.socket.recv()` until retired or socket closes."""
+        while not slot.retired:
+            raw = await slot.socket.recv()
+            if slot.retired:
+                return
+            self._confirm_slot(slot)
+            events = self._translate_frame_events(json.loads(raw))
+            await self._enqueue_slot_events(slot, events)
+
+    async def _enqueue_slot_events(
+        self, slot: _SocketSlot, events: list[base.BackendEvent]
+    ) -> None:
+        """Updates state and puts translated events with backpressure."""
+        for raw_event in events:
+            if slot.retired:
+                return
+            event = self._prepare_outbound_event(slot, raw_event)
+            await self._receive_queue.put(event)
+
+    def _prepare_outbound_event(
+        self, slot: _SocketSlot, event: base.BackendEvent
+    ) -> base.BackendEvent:
+        """Stamps `BargeIn`, resets resume budget on output, marks GoAway."""
+        if isinstance(event, base.BargeIn) and event.received_at is None:
+            event = dataclasses.replace(event, received_at=self._clock.now())
+        if isinstance(
+            event, (base.AudioOut, base.BargeIn, base.EndOfInteraction)
+        ):
+            self._on_agent_output_event(slot, event)
+        elif (
+            isinstance(event, base.BackendError)
+            and event.outcome is base.Outcome.ROLLOVER
+        ):
+            slot.goaway_received = True
+        return event
+
+    def _on_agent_output_event(
+        self, slot: _SocketSlot, event: base.BackendEvent
+    ) -> None:
+        """Tracks `endSession` and resets abrupt resume counter on output."""
+        if isinstance(event, base.EndOfInteraction):
+            self._flags.end_session_received = True
+        if slot is self._active and slot.confirmed:
+            self._flags.abrupt_resumes_used = 0
+
+    async def _on_reader_closed(
+        self, slot: _SocketSlot, err: websockets.exceptions.ConnectionClosed
+    ) -> None:
+        """Logs raw close, updates slot state, and routes close disposition."""
+        self._cancel_quiet_nowait(slot)
+        code, reason = _close_code_from_error(err)
+        info = _CloseInfo(code=code, reason=reason)
+        slot.mark_closed(info)
+        self._log_close_raw(code, reason)
+        if slot.retired or self._flags.closing:
+            return
+        await self._route_slot_close(slot, info)
+
+    async def _route_slot_close(
+        self, slot: _SocketSlot, info: _CloseInfo
+    ) -> None:
+        """Dispatches unretired close by role (first or active)."""
+        if slot.role is _SocketRole.FIRST and not slot.confirmed:
+            await self._handle_unconfirmed_first_close(info)
+            return
+        if slot is self._active:
+            await self._handle_confirmed_active_close(slot, info)
+
+    async def _handle_unconfirmed_first_close(self, info: _CloseInfo) -> None:
+        """Ends call with no second socket on first-socket pre-confirm close."""
+        self._active = None
+        await self._receive_queue.put(
+            _classify_unconfirmed_first_close(info.code, info.reason)
+        )
+
+    async def _handle_confirmed_active_close(
+        self, slot: _SocketSlot, info: _CloseInfo
+    ) -> None:
+        """Handles close on confirmed `_active`: end, suppress, or fail."""
+        self._active = None
+        if self._flags.end_session_received:
+            await self._receive_queue.put(base.StreamEnded(code=info.code))
+            return
+        if slot.goaway_received:
+            return
+        await self._emit_unexpected_confirmed_close(info)
+
+    async def _emit_unexpected_confirmed_close(self, info: _CloseInfo) -> None:
+        """Applies single abrupt-resume budget or emits fatal error."""
+        can_resume = self._flags.abrupt_resumes_used < ABRUPT_RESUME_BUDGET
+        event = _classify_confirmed_close(
+            info.code, info.reason, can_resume=can_resume
+        )
+        if event.outcome is base.Outcome.RESTART_WARN:
+            self._flags.abrupt_resumes_used += 1
+        await self._receive_queue.put(event)
+
+    async def _on_reader_unexpected_error(self, slot: _SocketSlot) -> None:
+        """Aborts errored slot, detaches it, and emits fixed fatal error."""
+        self._cancel_quiet_nowait(slot)
+        _abort_transport(slot.socket)
+        logger.error(
+            "Error in CES listener",
+            exc_info=True,
+            extra=self._log_extra("ces_listener_error", None),
+        )
+        self._detach_errored_slot(slot)
+        if slot.retired or self._flags.closing:
+            return
+        await self._emit_reader_fatal(slot)
+
+    def _detach_errored_slot(self, slot: _SocketSlot) -> bool:
+        """Marks `slot` fatally closed and removes it from active/pending."""
+        slot.mark_closed(_CloseInfo(_ABNORMAL_CLOSE_CODE, "", fatal=True))
+        if slot is self._pending:
+            self._pending = None
+            return True
+        if slot is self._active:
+            self._active = None
+        return False
+
+    async def _emit_reader_fatal(self, slot: _SocketSlot) -> None:
+        """Pushes fixed caller-safe FATAL error onto the receive queue."""
+        caller_info = (
+            base.INFO_SETUP_FAILED
+            if slot.role is _SocketRole.FIRST and not slot.confirmed
+            else base.INFO_SESSION_ENDED_UNEXPECTEDLY
+        )
+        await self._receive_queue.put(
+            base.BackendError(
+                caller_info=caller_info, outcome=base.Outcome.FATAL
+            )
+        )
+
     async def _discard_websocket(self) -> None:
         """Closes a half-set-up socket so a retry starts clean."""
         if self._websocket is None:
@@ -1128,11 +1317,16 @@ class CesWebSocketBackend:
             )
 
     async def receive(self) -> base.BackendEvent | None:
-        """Waits for the next CES message and translates it.
+        """Pulls the next translated event from the bounded queue, or None.
 
-        Returns:
-          The backend event, or None for messages that need no action.
+        Contract: in=none; out=BackendEvent|None; state=_receive_queue;
+        effects=none; idempotency=non-idemp; errors=CancelledError.
         """
+        if self._flags.v2_started:
+            return await self._receive_queue.get()
+        return await self._receive_legacy()
+
+    async def _receive_legacy(self) -> base.BackendEvent | None:
         try:
             message = await self._websocket.recv()
             return self._translate(json.loads(message))

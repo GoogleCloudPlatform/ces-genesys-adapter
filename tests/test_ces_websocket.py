@@ -33,7 +33,9 @@ from src import genesys_ws
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
+from tests.fakes import clock as fake_clock
 from tests.fakes import genesys_peer
+from tests.fakes import harness
 from tests.fakes import telemetry
 
 _AGENT = "projects/p1/locations/us/apps/app1"
@@ -604,6 +606,237 @@ def test_log_close_raw_redacts_reason_and_sets_level(log_capture, code, level):
     log_capture.verify_events(["ces_close_raw"])
     assert log_capture.events[-1].level == level
     assert log_capture.events[-1].record["reason"] == "<REDACTED>"
+
+
+async def _stop_active_slot(be: ces_websocket.CesWebSocketBackend) -> None:
+    slot = be._active
+    if slot is None:
+        return
+    slot.mark_retired()
+    tasks = [t for t in (slot.quiet_task, slot.reader_task) if t]
+    await ces_websocket._cancel_tasks(tasks)
+
+
+def _activate_slot(
+    transport: ces_server.FakeCesTransport,
+) -> tuple[ces_websocket.CesWebSocketBackend, fake_clock.FakeClock]:
+    clk = fake_clock.FakeClock()
+    deps = ces_websocket.CesBackendDeps(clock=clk)
+    be = ces_websocket.CesWebSocketBackend(_log_extra, deps=deps)
+    be._activate_first_slot(transport)
+    return be, clk
+
+
+async def _run_short_stall_burst(count: int):
+    sent_all = asyncio.Event()
+    ping_now = asyncio.Event()
+    pong_done = asyncio.Event()
+
+    async def script(idx: int, ces: ces_server.FakeCesConnection) -> None:
+        del idx
+        for i in range(count):
+            b64 = base64.b64encode(i.to_bytes(2, "big")).decode("ascii")
+            await ces.send({"sessionOutput": {"audio": b64}})
+        sent_all.set()
+        await ping_now.wait()
+        await asyncio.wait_for(await ces.connection.ping(), 2.0)
+        pong_done.set()
+
+    async with ces_server.FakeCesServer(script) as srv:
+        be = ces_websocket.CesWebSocketBackend(_log_extra, srv.base_url)
+        ws = await websockets.connect(
+            f"{srv.base_url}us",
+            close_timeout=ces_websocket.CLOSE_TIMEOUT_S,
+            ping_interval=ces_websocket.KEEPALIVE_INTERVAL_S,
+            ping_timeout=ces_websocket.KEEPALIVE_TIMEOUT_S,
+        )
+        be._activate_first_slot(ws)
+        try:
+            clk = fake_clock.FakeClock()
+            await asyncio.wait_for(sent_all.wait(), 2.0)
+            while be._receive_queue.qsize() < 256:
+                await clk.sleep(0)
+            for _ in range(10):
+                await clk.sleep(0)
+            stalled_open = be.is_connected()
+            held_qsize = be._receive_queue.qsize()
+            ping_now.set()
+            got = [(await be.receive()).audio for _ in range(count)]
+            await asyncio.wait_for(pong_done.wait(), 2.0)
+            state = {
+                "held_qsize": held_qsize,
+                "stalled_open": stalled_open,
+                "drained_open": be.is_connected(),
+                "pong_ok": pong_done.is_set(),
+            }
+            return state, got
+        finally:
+            await _stop_active_slot(be)
+            await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_receive_queue_holds_frames_through_short_consumer_stall():
+    """Short consumer stall holds at 256, keeps socket open, loses 0 frames."""
+    state, got = await asyncio.wait_for(_run_short_stall_burst(300), 5.0)
+    harness.verify_contract_terms(
+        state,
+        expected={
+            "held_qsize": 256,
+            "stalled_open": True,
+            "drained_open": True,
+            "pong_ok": True,
+        },
+    )
+    assert got == [i.to_bytes(2, "big") for i in range(300)]
+
+
+async def _run_slot_confirmation() -> dict:
+    be_quiet, clk_quiet = _activate_slot(ces_server.FakeCesTransport())
+    try:
+        await clk_quiet.advance(1.99)
+        before = be_quiet._active.confirmed
+        await clk_quiet.advance(0.01)
+        after = be_quiet._active.confirmed
+        quiet_timers = clk_quiet.pending_timers
+    finally:
+        await _stop_active_slot(be_quiet)
+    delivered = asyncio.Event()
+
+    async def send_one_frame() -> str:
+        if not delivered.is_set():
+            delivered.set()
+            return json.dumps({"sessionOutput": {"turnCompleted": True}})
+        await asyncio.Event().wait()
+        return ""
+
+    be_frame, clk_frame = _activate_slot(
+        ces_server.FakeCesTransport(on_recv=send_one_frame)
+    )
+    try:
+        await asyncio.wait_for(be_frame.receive(), 2.0)
+        await clk_frame.sleep(0)
+        frame_ok = be_frame._active.confirmed
+        frame_timers = clk_frame.pending_timers
+    finally:
+        await _stop_active_slot(be_frame)
+    return {
+        "before_2s": before,
+        "at_2s": after,
+        "quiet_timers": quiet_timers,
+        "on_frame": frame_ok,
+        "frame_timers": frame_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_first_slot_confirms_at_2s_quiet_window_or_on_first_frame():
+    """Slot stays unconfirmed at 1.99 s, confirms at 2.0 s or on first frame."""
+    got = await asyncio.wait_for(_run_slot_confirmation(), 5.0)
+    harness.verify_contract_terms(
+        got,
+        expected={
+            "before_2s": False,
+            "at_2s": True,
+            "quiet_timers": 0,
+            "on_frame": True,
+            "frame_timers": 0,
+        },
+    )
+
+
+async def _run_unconfirmed_first_close():
+    async def drop_now() -> str:
+        raise _ws_close_err(code=1006, reason="dropped")
+
+    be, clk = _activate_slot(ces_server.FakeCesTransport(on_recv=drop_now))
+    event = await asyncio.wait_for(be.receive(), 2.0)
+    await clk.sleep(0)
+    return event, {
+        "connected": be.is_connected(),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_first_socket_close_emits_fatal_setup_failed(
+    log_capture,
+):
+    """Unconfirmed first-socket close emits FATAL with INFO_SETUP_FAILED."""
+    ev, state = await asyncio.wait_for(_run_unconfirmed_first_close(), 5.0)
+    assert ev == base.BackendError(
+        "1006", None, True, base.INFO_SETUP_FAILED, _FA
+    )
+    harness.verify_contract_terms(
+        state, expected={"connected": False, "timers": 0}, logs=log_capture
+    )
+    log_capture.verify_events(["ces_close_raw"])
+
+
+async def _run_confirmed_close_after_end_session():
+    steps = [
+        json.dumps({"endSession": {}}),
+        _ws_close_err(code=1000, reason="done"),
+    ]
+
+    async def recv_seq() -> str:
+        item = steps.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    be, clk = _activate_slot(ces_server.FakeCesTransport(on_recv=recv_seq))
+    first = await asyncio.wait_for(be.receive(), 2.0)
+    second = await asyncio.wait_for(be.receive(), 2.0)
+    await clk.sleep(0)
+    return first, second, be.is_connected()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_close_after_end_session_emits_stream_ended():
+    """Confirmed close after endSession emits StreamEnded instead of error."""
+    first, second, connected = await asyncio.wait_for(
+        _run_confirmed_close_after_end_session(), 5.0
+    )
+    assert isinstance(first, base.EndOfInteraction)
+    assert second == base.StreamEnded(code=1000)
+    assert not connected
+
+
+async def _run_confirmed_1006_twice():
+    gates = [asyncio.Event(), asyncio.Event()]
+
+    def make_transport(gate: asyncio.Event) -> ces_server.FakeCesTransport:
+        async def wait_then_drop() -> str:
+            await gate.wait()
+            raise _ws_close_err(code=1006, reason="")
+
+        return ces_server.FakeCesTransport(on_recv=wait_then_drop)
+
+    be, clk = _activate_slot(make_transport(gates[0]))
+    await clk.advance(ces_websocket.CONFIRM_QUIET_WINDOW_S)
+    gates[0].set()
+    ev1 = await asyncio.wait_for(be.receive(), 2.0)
+    be._activate_first_slot(make_transport(gates[1]))
+    await clk.advance(ces_websocket.CONFIRM_QUIET_WINDOW_S)
+    gates[1].set()
+    ev2 = await asyncio.wait_for(be.receive(), 2.0)
+    return ev1, ev2, be.is_connected()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_1006_emits_restart_warn_once_then_fatal():
+    """Confirmed 1006 emits RESTART_WARN once, then FATAL on second loss."""
+    ev1, ev2, connected = await asyncio.wait_for(
+        _run_confirmed_1006_twice(), 5.0
+    )
+    assert ev1 == base.BackendError(
+        "1006", None, True, base.INFO_SESSION_ENDED_UNEXPECTEDLY, _RW
+    )
+    assert ev2 == base.BackendError(
+        "1006", None, True, base.INFO_SESSION_ENDED_UNEXPECTEDLY, _FA
+    )
+    assert not connected
 
 
 if __name__ == "__main__":
