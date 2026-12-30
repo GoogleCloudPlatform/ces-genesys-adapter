@@ -340,3 +340,30 @@ class AdapterTestHarness:
         if any(e.record.get(key) == want for e in target):
             return None
         return f"field {key}={want!r} not found in matching step logs"
+
+
+def verify_contract_terms(
+    actual: Mapping[str, Any],
+    *,
+    expected: Mapping[str, Any],
+    logs: LogCapture | None = None,
+) -> None:
+    """Asserts named contract terms match `expected`; dumps logs on failure."""
+    diffs = [
+        f"{key}={actual.get(key)!r}, want {want!r}"
+        for key, want in expected.items()
+        if actual.get(key) != want
+    ]
+    if not diffs:
+        return
+    body = "\n  ".join(diffs)
+    dump = f"\n{logs.dump_once()}" if logs is not None else ""
+    raise AssertionError(f"Contract mismatch:\n  {body}{dump}")
+
+
+def verify_log_absent(logs: LogCapture, *, text: str) -> None:
+    """Asserts `text` never appears in captured logs; dumps once on failure."""
+    if text in str(logs.events):
+        raise AssertionError(
+            f"Forbidden text {text!r} found in logs:\n{logs.dump_once()}"
+        )
