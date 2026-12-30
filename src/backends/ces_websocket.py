@@ -1218,10 +1218,12 @@ class CesWebSocketBackend:
         self._confirm_slot(slot)
 
     def _confirm_slot(self, slot: _SocketSlot) -> None:
-        """Atomically confirms `slot` and cancels its quiet timer."""
+        """Atomically confirms `slot` and promotes confirmed replacement."""
         if not slot.mark_confirmed():
             return
         self._cancel_quiet_nowait(slot)
+        if slot.role is _SocketRole.REPLACEMENT and slot is self._pending:
+            self._promote_confirmed_replacement(slot)
 
     @staticmethod
     def _cancel_quiet_nowait(slot: _SocketSlot) -> None:
@@ -1229,6 +1231,42 @@ class CesWebSocketBackend:
         task = slot.quiet_task
         if task is not None and task is not asyncio.current_task():
             task.cancel()
+
+    def _promote_confirmed_replacement(self, slot: _SocketSlot) -> None:
+        """Swaps confirmed replacement into `_active`, logs, and retires old."""
+        old_slot = self._active
+        self._active = slot
+        self._pending = None
+        self._emit_rollover_log(
+            self._build_rollover_record(
+                "confirmed", "OK", self._compute_gap_ms(slot)
+            )
+        )
+        self._rollover.reset()
+        if old_slot is not None:
+            self._schedule_slot_retirement(old_slot, abort_socket=False)
+
+    def _compute_gap_ms(self, slot: _SocketSlot) -> int | None:
+        """Computes rollover-start to first-input gap in ms, or None if idle."""
+        if slot.first_input_at is None or self._rollover.started_at is None:
+            return None
+        return max(
+            0, int((slot.first_input_at - self._rollover.started_at) * 1000)
+        )
+
+    def _schedule_slot_retirement(
+        self, slot: _SocketSlot, *, abort_socket: bool
+    ) -> None:
+        """Marks `slot` retired and schedules tracked reader/socket cleanup."""
+        slot.mark_retired()
+        self._cancel_quiet_nowait(slot)
+        if slot.reader_task is not None:
+            slot.reader_task.cancel()
+        task = asyncio.create_task(
+            self._teardown_slot(slot, abort_socket=abort_socket)
+        )
+        self._retire_tasks[task] = slot
+        task.add_done_callback(lambda t: self._retire_tasks.pop(t, None))
 
     async def _teardown_slot(
         self, slot: _SocketSlot, *, abort_socket: bool
@@ -1310,7 +1348,11 @@ class CesWebSocketBackend:
         """Tracks `endSession` and resets abrupt resume counter on output."""
         if isinstance(event, base.EndOfInteraction):
             self._flags.end_session_received = True
-        if slot is self._active and slot.confirmed:
+        if (
+            slot is self._active
+            and slot.confirmed
+            and not self._rollover.active
+        ):
             self._flags.abrupt_resumes_used = 0
 
     async def _on_reader_closed(
@@ -1329,9 +1371,12 @@ class CesWebSocketBackend:
     async def _route_slot_close(
         self, slot: _SocketSlot, info: _CloseInfo
     ) -> None:
-        """Dispatches unretired close by role (first or active)."""
+        """Dispatches unretired close by role (first, pending, active)."""
         if slot.role is _SocketRole.FIRST and not slot.confirmed:
             await self._handle_unconfirmed_first_close(info)
+            return
+        if slot is self._pending:
+            await self._handle_pending_close(info)
             return
         if slot is self._active:
             await self._handle_confirmed_active_close(slot, info)
@@ -1343,6 +1388,38 @@ class CesWebSocketBackend:
             _classify_unconfirmed_first_close(info.code, info.reason)
         )
 
+    async def _handle_pending_close(self, info: _CloseInfo) -> None:
+        """Handles close of an unconfirmed replacement socket."""
+        self._pending = None
+        if self._flags.in_rollover_call:
+            return
+        failure = _failure_from_close(info.code, info.reason)
+        retryable = is_retryable_rollover_close(info.code, info.reason)
+        if retryable and self._can_start_another_attempt():
+            await self._emit_rollover_retry(failure)
+        else:
+            await self._emit_rollover_fatal(failure, retryable=retryable)
+
+    async def _emit_rollover_fatal(
+        self, failure: _RolloverFailure, *, retryable: bool
+    ) -> None:
+        """Logs `exhausted`/`failed` and signals FATAL."""
+        outcome = "exhausted" if retryable else "failed"
+        self._end_rollover_with_failure(outcome, failure)
+        await self._receive_queue.put(
+            failure.to_backend_error(base.Outcome.FATAL)
+        )
+
+    async def _emit_rollover_retry(self, failure: _RolloverFailure) -> None:
+        """Logs `retrying` and signals `RESTART` keeping old slot."""
+        self._rollover.last_failure = failure
+        self._emit_rollover_log(
+            self._build_rollover_record("retrying", failure.status, None)
+        )
+        await self._receive_queue.put(
+            failure.to_backend_error(base.Outcome.RESTART)
+        )
+
     async def _handle_confirmed_active_close(
         self, slot: _SocketSlot, info: _CloseInfo
     ) -> None:
@@ -1351,7 +1428,7 @@ class CesWebSocketBackend:
         if self._flags.end_session_received:
             await self._receive_queue.put(base.StreamEnded(code=info.code))
             return
-        if slot.goaway_received:
+        if slot.goaway_received or self._rollover.active:
             return
         await self._emit_unexpected_confirmed_close(info)
 
@@ -1435,6 +1512,16 @@ class CesWebSocketBackend:
             self._rollover.begin(self._clock.now(), cause)
         assert self._rollover.started_at is not None
         return self._rollover.started_at + ROLLOVER_BUDGET_S
+
+    def _can_start_another_attempt(self) -> bool:
+        """Returns True if attempt count and 5 s window allow another try."""
+        if not self._rollover.active or self._rollover.started_at is None:
+            return False
+        deadline = self._rollover.started_at + ROLLOVER_BUDGET_S
+        return (
+            self._rollover.attempt < ROLLOVER_MAX_ATTEMPTS
+            and self._clock.now() < deadline
+        )
 
     async def _run_rollover_or_fail(
         self, url: str, prepared: _PreparedSession, deadline: float
