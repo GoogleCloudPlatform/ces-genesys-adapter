@@ -46,6 +46,8 @@ HANGUP_WRAPUP_TIMEOUT_S = 5.0
 PACER_DRAIN_TIMEOUT_S = 25.0
 # Longest wait for agent audio to finish playing before `disconnect`.
 PLAYBACK_DRAIN_CAP_S = 1.5
+# Fixed maximum call duration before clean forced disconnect (under 3,600 s).
+CALL_DURATION_LIMIT_S = 3540.0
 _MAX_LOGGED_DROPPED_KEYS = 64
 _MAX_LOGGED_KEY_LEN = 128
 
@@ -624,6 +626,11 @@ class CallSession:
             )
         )
 
+    def _remaining_duration_s(self) -> float:
+        """Returns non-negative seconds left before the 3,540 s call limit."""
+        deadline = self._timing.accepted_at + CALL_DURATION_LIMIT_S
+        return max(0.0, deadline - self._clock.now())
+
     @property
     def pacer(self) -> pacer.OutboundPacer:
         """The outbound pacer."""
@@ -754,7 +761,7 @@ class CallSession:
         return True
 
     async def _activate_session(self) -> bool:
-        """Sends `opened`, enters ACTIVE, and starts listener and pacer."""
+        """Sends `opened`, enters ACTIVE, and starts listener and timer."""
         if self._state is not CallState.OPENING:
             return False
         await self._send_opened()
@@ -762,6 +769,9 @@ class CallSession:
             return False
         self._timing.opened_at = self._clock.now()
         self._start_listener()
+        self._teardown.duration_task = asyncio.create_task(
+            self._run_duration_limit_timer()
+        )
         return True
 
     async def _fail_invalid_input(self, err: base.BackendInputError) -> None:
@@ -859,6 +869,13 @@ class CallSession:
         """Starts the v2 backend receive listener and outbound pacer tasks."""
         self._listen_task = asyncio.create_task(self._listen_v2())
         self._pacer.start()
+
+    async def _run_duration_limit_timer(self) -> None:
+        """Sleeps on injected clock until the 3,540 s limit, then ends call."""
+        remaining_s = self._remaining_duration_s()
+        if remaining_s > 0.0:
+            await self._clock.sleep(remaining_s)
+        await self._on_duration_limit()
 
     async def _resolve_parameters(
         self, input_variables: Mapping[str, Any]
@@ -1448,6 +1465,28 @@ class CallSession:
             # Anchor to the start time so the pace doesn't drift.
             delay_s = started + frames * SILENCE_FRAME_S - loop.time()
             await asyncio.sleep(max(0.0, delay_s))
+
+    async def _on_duration_limit(self) -> None:
+        """Handles 3,540 s duration cap with clean `CALL_DURATION_LIMIT` end."""
+        if not self._claim_ending("duration_limit"):
+            return
+        await self._cancel_tasks_for_ending()
+        if not await self._drain_for_ending():
+            return
+        sys_error = await self._disconnect_duration_limit_if_open()
+        await self._complete_ending(
+            CallEndRecord(cause="duration_limit", sys_error=sys_error),
+            "duration_limit_finish",
+        )
+
+    async def _disconnect_duration_limit_if_open(self) -> str | None:
+        """Sends `CALL_DURATION_LIMIT` disconnect unless caller closed."""
+        if self._teardown.genesys_closed.is_set():
+            return None
+        await self._send_completed_disconnect(
+            {"SYS_ERROR": base.SYS_ERROR_CALL_DURATION_LIMIT}
+        )
+        return base.SYS_ERROR_CALL_DURATION_LIMIT
 
     async def _cancel_tasks_for_hangup(self) -> None:
         """Cancels setup, rollover, duration, silence, and listener tasks."""

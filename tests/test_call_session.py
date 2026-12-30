@@ -1810,3 +1810,180 @@ async def test_agent_end_drain_cancels_discard_reader_leaving_event_queued():
         ces_closed=True,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _enter_duration_drain(h: harness.AdapterTestHarness):
+    gws, ces = await _open_harness_call(h)
+    seen_at_open = len(ces.received)
+    await ces.send_audio(8000)
+    await h.wait_until(
+        lambda: any(e.log_type == "ces_recv_audio" for e in h.logs.events)
+    )
+    await h.clock.advance(call_session.CALL_DURATION_LIMIT_S)
+    await h.wait_until(lambda: gws.call.state is _S.ENDING)
+    return gws, ces, seen_at_open
+
+
+async def _collect_duration_interrupt_outcome(
+    h: harness.AdapterTestHarness, ces, seen_at_open: int
+):
+    await _wait_call_end(h)
+    await asyncio.wait_for(ces.wait_for(lambda m: "clientHalfClose" in m), 2.0)
+    await ces.connection.close(1000, "")
+    await asyncio.wait_for(ces.closed.wait(), 2.0)
+    h.genesys.end()
+    await h.clock.sleep(0)
+    post_open = ces.received[seen_at_open:]
+    events = [m for m in post_open if "event" in m.get("realtimeInput", {})]
+    out = {
+        **h.call_outcome(),
+        "disconnects": len(h.genesys.messages("disconnect")),
+        "half_close": any("clientHalfClose" in m for m in post_open),
+        "events": events,
+        "timers": h.clock.pending_timers,
+    }
+    return out, h.logs
+
+
+async def _run_close_during_duration_drain():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces, seen = await _enter_duration_drain(h)
+        await h.exchange(harness.close_frame(), until="closed")
+        return await _collect_duration_interrupt_outcome(h, ces, seen)
+
+
+async def _run_drop_during_duration_drain():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces, seen = await _enter_duration_drain(h)
+        h.genesys.drop(websockets.exceptions.ConnectionClosedError(None, None))
+        return await _collect_duration_interrupt_outcome(h, ces, seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "closed"),
+    [
+        (_run_close_during_duration_drain, 1),
+        (_run_drop_during_duration_drain, 0),
+    ],
+)
+async def test_genesys_close_during_duration_drain_keeps_duration_cause(
+    runner, closed
+):
+    """Caller close/drop during 3540 s drain keeps duration_limit, no disc."""
+    actual, logs = await runner()
+    logs.verify_events(["call_end"])
+    want = dict(
+        closed=closed,
+        disconnects=0,
+        half_close=True,
+        events=[],
+        end_cause="duration_limit",
+        end_sys_error=None,
+        timers=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=logs)
+
+
+def _duration_race_outcome(h: harness.AdapterTestHarness, gws):
+    return {
+        **h.call_outcome(),
+        "state": gws.call.state,
+        "open_calls": h.open_calls.count,
+        "unregisters": h.open_calls.unregisters,
+        "disconnects": len(h.genesys.messages("disconnect")),
+    }
+
+
+async def _run_duration_then_close_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await h.clock.advance(call_session.CALL_DURATION_LIMIT_S)
+        await asyncio.wait_for(
+            ces.wait_for(lambda m: "clientHalfClose" in m), 2.0
+        )
+        await h.exchange(harness.close_frame(), until="closed")
+        await ces.connection.close(1000, "")
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_call_end(h)
+        return _duration_race_outcome(h, gws), h.logs
+
+
+async def _run_hangup_vs_duration_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await h.clock.advance(call_session.CALL_DURATION_LIMIT_S - 0.1)
+        await asyncio.gather(
+            gws.call.hangup(send_closed=True),
+            h.clock.advance(0.1),
+        )
+        await ces.connection.close(1000, "")
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_call_end(h)
+        return _duration_race_outcome(h, gws), h.logs
+
+
+async def _run_duration_vs_agent_end_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces, _ = await _enter_duration_drain(h)
+        await ces.send({"endSession": {}})
+        await h.wait_until(
+            lambda: any(
+                e.log_type == "ces_recv_endsession" for e in h.logs.events
+            )
+        )
+        await gws.call.stop_audio()
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await _wait_call_end(h)
+        return _duration_race_outcome(h, gws), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "want"),
+    [
+        (
+            _run_duration_then_close_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="duration_limit",
+                disconnects=1,
+                closed=1,
+            ),
+        ),
+        (
+            _run_hangup_vs_duration_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="caller_close",
+                disconnects=0,
+                closed=1,
+            ),
+        ),
+        (
+            _run_duration_vs_agent_end_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="duration_limit",
+                disconnects=1,
+                closed=0,
+            ),
+        ),
+    ],
+)
+async def test_concurrent_duration_limit_and_hangup_emits_exact_single_end(
+    runner, want
+):
+    """Concurrent duration limit, hangup, and agent end emit one call_end."""
+    out, logs = await runner()
+    logs.verify_events(["call_end"])
+    harness.verify_contract_terms(out, expected=want, logs=logs)
