@@ -45,6 +45,12 @@
           "exc_type": {"type": "string"}
         }
       },
+      "rollover_task_error": {
+        "required": ["exc_type"],
+        "properties": {
+          "exc_type": {"type": "string"}
+        }
+      },
       "backend_open_retry": {
         "required": ["attempt", "code", "error"],
         "properties": {
