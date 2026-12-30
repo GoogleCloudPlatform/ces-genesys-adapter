@@ -479,7 +479,9 @@ class AdapterTestHarness:
         async def hooked_send(data: str | bytes) -> None:
             nonlocal paused_once
             frame_type = (
-                json.loads(data).get("type") if isinstance(data, str) else None
+                "audio"
+                if isinstance(data, bytes)
+                else json.loads(data).get("type")
             )
             if self._tap_send_order and frame_type:
                 self.send_order.append(f"genesys:{frame_type}")

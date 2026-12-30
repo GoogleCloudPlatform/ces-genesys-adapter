@@ -1687,3 +1687,124 @@ async def test_call_end_metrics_measure_duration_setup_and_agent_idle(
     actual, logs = await runner()
     logs.verify_events(["call_end"])
     harness.verify_contract_terms(actual, expected=expected, logs=logs)
+
+
+async def _run_agent_end_then_close_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.exchange(harness.close_frame(), until="closed")
+        await _wait_call_end(h)
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "disconnects": len(h.genesys.messages("disconnect")),
+        }
+        return out, h.logs
+
+
+async def _run_hangup_vs_agent_end_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await asyncio.gather(
+            gws.call.hangup(send_closed=True),
+            ces.send({"endSession": {}}),
+        )
+        await ces.connection.close(1000, "")
+        await _wait_call_end(h)
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "disconnects": len(h.genesys.messages("disconnect")),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "want"),
+    [
+        (
+            _run_agent_end_then_close_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="agent_end",
+                disconnects=1,
+                closed=1,
+            ),
+        ),
+        (
+            _run_hangup_vs_agent_end_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="caller_close",
+                disconnects=0,
+                closed=1,
+            ),
+        ),
+    ],
+)
+async def test_concurrent_agent_end_and_hangup_race_emits_exact_single_call_end(
+    runner, want
+):
+    """Concurrent agent end and hangup yield exact deterministic winners."""
+    out, logs = await runner()
+    logs.verify_events(["call_end"])
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_agent_end_drain_cancels_discard_reader():
+    h = harness.AdapterTestHarness.ces_default().with_slow_genesys_send(
+        "disconnect"
+    )
+    async with h:
+        gws, ces = await _open_harness_call(h)
+        try:
+            await ces.send({"endSession": {}})
+            await asyncio.wait_for(h.genesys_send_paused.wait(), 2.0)
+            await ces.send({"sessionOutput": {"text": "after-drain"}})
+            await h.wait_until(
+                lambda: any(
+                    e.log_type == "ces_recv_text" for e in h.logs.events
+                )
+            )
+            for _ in range(10):
+                await h.clock.sleep(0)
+            queued_after_drain = gws.call._backend._receive_queue.qsize()
+        finally:
+            h.release_genesys_send()
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        out = {
+            **h.call_outcome(),
+            "queued_after_drain": queued_after_drain,
+            "ces_closed": ces.closed.is_set(),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_agent_end_drain_cancels_discard_reader_leaving_event_queued():
+    """End drain cancels its discard reader so later events stay queued."""
+    out, logs = await _run_agent_end_drain_cancels_discard_reader()
+    logs.verify_events(["call_end"])
+    want = dict(
+        disc_reason="completed",
+        end_cause="agent_end",
+        queued_after_drain=1,
+        ces_closed=True,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

@@ -14,6 +14,8 @@
 
 """Virtual-clock, telemetry-capture, and fake-hook contract tests."""
 
+# pylint: disable=protected-access
+
 import asyncio
 import contextlib
 import io
@@ -32,6 +34,7 @@ from tests.fakes.genesys_peer import FakeGenesysSocket
 from tests.fakes.harness import AdapterTestHarness
 from tests.fakes.harness import ANY
 from tests.fakes.harness import HarnessConfig
+from tests.fakes.harness import open_frame
 from tests.fakes.harness import StepContract
 from tests.fakes.harness import verify_contract_terms
 from tests.fakes.telemetry import LogCapture
@@ -418,3 +421,64 @@ async def test_preset_with_connect_statuses_rejects_then_connects(sink):
     """with_connect_statuses raises InvalidStatus then connects normally."""
     actual = await _exercise_connect_statuses(sink)
     verify_contract_terms(actual, expected=dict(status=403, calls=2))
+
+
+async def _run_agent_end_mutant(sink: io.StringIO, *, mutant: str):
+    async with AdapterTestHarness.ces_default().with_log_sink(sink) as h:
+        gws = await h.start_v2()
+        await h.exchange(open_frame(), until="opened")
+        call = gws.call
+        ces = h.ces_server.connections[0]
+        if mutant == "drop_disc":
+
+            async def noop_disc(output_vars):
+                del output_vars
+                return None
+
+            call._send_completed_disconnect = noop_disc
+        elif mutant == "dup_disc":
+            orig_disc = call._send_completed_disconnect
+
+            async def dup_disc(ov):
+                await orig_disc(ov)
+                gws.disconnect_initiated = False
+                await orig_disc(ov)
+
+            call._send_completed_disconnect = dup_disc
+        elif mutant == "drop_end":
+            call._log_call_end = lambda _r, _m: None
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.wait_until(lambda: call.state.value == "closed")
+        contract = StepContract(disconnects=1, expected_log_types=("call_end",))
+        err = None
+        try:
+            h.verify_step(contract)
+        except AssertionError as exc:
+            err = str(exc)
+        return err, h.logs.dump_count
+
+
+@pytest.mark.asyncio
+async def test_dropped_disconnect_fails_step_contract(sink):
+    """Mutated handler skipping disconnect fails contract and dumps once."""
+    err, dumps = await _run_agent_end_mutant(sink, mutant="drop_disc")
+    assert "disconnects=0, want 1" in (err or "")
+    assert dumps == 1
+    assert "DEBUG " in sink.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_disconnect_fails_step_contract(sink):
+    """Mutated handler sending two disconnects fails disconnects=1."""
+    err, dumps = await _run_agent_end_mutant(sink, mutant="dup_disc")
+    assert "disconnects=2, want 1" in (err or "")
+    assert dumps == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_call_end_milestone_fails_step_contract(sink):
+    """Mutated session omitting call_end fails expected_log_types check."""
+    err, dumps = await _run_agent_end_mutant(sink, mutant="drop_end")
+    assert "logs ['call_end'] not in " in (err or "")
+    assert dumps == 1
