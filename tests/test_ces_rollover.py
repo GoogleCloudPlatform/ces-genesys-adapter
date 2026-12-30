@@ -27,6 +27,8 @@ import pytest
 import websockets
 from websockets import frames as ws_frames
 
+from src import pacer
+from src import settings
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
@@ -2733,5 +2735,280 @@ async def test_buffer_overflow_emits_one_warning_per_dropping_buffer():
     want = dict(
         drops=[("WARNING", "kept", 1600), ("WARNING", "rolling", 800)],
         state="active",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _has_disc_event(msgs: list[dict[str, Any]]) -> bool:
+    want = settings.settings.disconnect_event_name
+    return any(
+        m.get("realtimeInput", {}).get("event", {}).get("event") == want
+        for m in msgs
+    )
+
+
+def _has_half_close(msgs: list[dict[str, Any]]) -> bool:
+    return any("clientHalfClose" in m for m in msgs)
+
+
+async def _close_mid_rollover_and_drain(
+    h: harness.AdapterTestHarness, primary: ces_server.FakeCesConnection
+) -> None:
+    await h.exchange(harness.close_frame(), until="closed")
+    await asyncio.wait_for(
+        primary.wait_for(lambda m: "clientHalfClose" in m), 2.0
+    )
+    await h.wait_until(primary.closed.is_set, step_s=0.5)
+
+
+def _unconfirmed_cfg() -> harness.HarnessConfig:
+    return harness.HarnessConfig(script=_confirm_script(repl_frame=None))
+
+
+async def _run_genesys_close_old_alive():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default(_unconfirmed_cfg()) as h:
+        gws = await _open_confirmed_goaway(h, gate, started)
+        await gws.call.send_audio(b"\x11" * 16000)
+        gate.set()
+        await h.wait_until(lambda: len(h.ces_server.connections) >= 2)
+        ces0, ces1 = h.ces_server.connections[0], h.ces_server.connections[1]
+        await asyncio.wait_for(ces1.wait_for(lambda m: "config" in m), 2.0)
+        await _close_mid_rollover_and_drain(h, ces0)
+        await asyncio.wait_for(ces1.closed.wait(), 2.0)
+        return dict(
+            old_disc=_has_disc_event(ces0.received),
+            old_hc=_has_half_close(ces0.received),
+            new_disc=_has_disc_event(ces1.received),
+            new_hc=_has_half_close(ces1.received),
+            end_cause=h.call_outcome()["end_cause"],
+            records=_rollover_logs(h.logs),
+        )
+
+
+async def _open_abrupt_unconfirmed(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws = await h.start_v2(connect=_gate_second_connect(h, gate, started))
+    await h.exchange(harness.open_frame(), until="opened")
+    await h.wait_until(lambda: gws.call._backend._active.confirmed)
+    h.ces_server.connections[0].connection.transport.abort()
+    await asyncio.wait_for(started.wait(), 2.0)
+    await gws.call.send_audio(b"\x22" * 16000)
+    gate.set()
+    await h.wait_until(lambda: len(h.ces_server.connections) >= 2)
+    return h.ces_server.connections[1]
+
+
+async def _run_genesys_close_old_dead():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default(_unconfirmed_cfg()) as h:
+        ces1 = await _open_abrupt_unconfirmed(h, gate, started)
+        await asyncio.wait_for(ces1.wait_for(lambda m: "config" in m), 2.0)
+        await _close_mid_rollover_and_drain(h, ces1)
+        return dict(
+            new_disc=_has_disc_event(ces1.received),
+            new_hc=_has_half_close(ces1.received),
+            end_cause=h.call_outcome()["end_cause"],
+            records=_rollover_logs(h.logs),
+        )
+
+
+async def _run_genesys_close_mid_rollover():
+    return dict(
+        old_alive=await _run_genesys_close_old_alive(),
+        old_dead=await _run_genesys_close_old_dead(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_genesys_close_mid_rollover_signals_old_else_newest():
+    """Genesys close mid-rollover signals old socket if alive else newest."""
+    out = await asyncio.wait_for(_run_genesys_close_mid_rollover(), 5.0)
+    want = dict(
+        old_alive=dict(
+            old_disc=True,
+            old_hc=True,
+            new_disc=False,
+            new_hc=False,
+            end_cause="caller_close",
+            records=[("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+        ),
+        old_dead=dict(
+            new_disc=True,
+            new_hc=True,
+            end_cause="caller_close",
+            records=[("INFO", "cancelled", "CANCELLED", "abrupt", 1, None)],
+        ),
+    )
+    harness.verify_contract_terms(out, expected=want)
+
+
+async def _run_veto_end_pending():
+    async with harness.AdapterTestHarness.ces_default(_unconfirmed_cfg()) as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces0 = h.ces_server.connections[0]
+        await ces0.send_audio(4800)
+        await ces0.send({"endSession": {}})
+        await h.wait_until(lambda: gws.call.state.value == "ending")
+        await h.trigger_goaway(0)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=0.1,
+        )
+        return dict(
+            end_cause=h.call_outcome()["end_cause"],
+            connects=h.connect_calls,
+            rollovers=_rollover_logs(h.logs),
+        )
+
+
+async def _run_veto_rollover_under_30s():
+    async with harness.AdapterTestHarness.ces_default(_unconfirmed_cfg()) as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        await h.clock.advance(3515.0)
+        await h.trigger_goaway(0)
+        state_after_goaway = gws.call.state.value
+        connects_after = h.connect_calls
+        await h.clock.advance(25.0)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=0.1,
+        )
+        return dict(
+            state_after_goaway=state_after_goaway,
+            connects_after=connects_after,
+            end_cause=h.call_outcome()["end_cause"],
+            end_sys_error=h.call_outcome()["end_sys_error"],
+        )
+
+
+async def _run_veto_restart_under_30s():
+    async with harness.AdapterTestHarness.ces_default(_unconfirmed_cfg()) as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        await h.wait_until(lambda: gws.call._backend._active.confirmed)
+        await h.clock.advance(3515.0)
+        t_abort = h.clock.now()
+        h.ces_server.connections[0].connection.transport.abort()
+        await h.wait_until(lambda: gws.call.state.value == "ending")
+        ended_at = h.clock.now()
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=0.1,
+        )
+        return dict(
+            immediate=ended_at == t_abort,
+            connects=h.connect_calls,
+            end_cause=h.call_outcome()["end_cause"],
+            end_sys_error=h.call_outcome()["end_sys_error"],
+        )
+
+
+_VETO_SE = base.SYS_ERROR_CALL_DURATION_LIMIT
+_VETO_INTEGRATION_CASES = [
+    (
+        _run_veto_end_pending,
+        dict(end_cause="agent_end", connects=1, rollovers=[]),
+    ),
+    (
+        _run_veto_rollover_under_30s,
+        dict(
+            state_after_goaway="active",
+            connects_after=1,
+            end_cause="duration_limit",
+            end_sys_error=_VETO_SE,
+        ),
+    ),
+    (
+        _run_veto_restart_under_30s,
+        dict(
+            immediate=True,
+            connects=1,
+            end_cause="duration_limit",
+            end_sys_error=_VETO_SE,
+        ),
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner,want", _VETO_INTEGRATION_CASES)
+async def test_rollover_veto_when_end_pending_or_under_30s_to_limit(
+    runner, want
+):
+    """Veto ignores ROLLOVER on end/under-30s; RESTART under 30s ends now."""
+    out = await asyncio.wait_for(runner(), 5.0)
+    harness.verify_contract_terms(out, expected=want)
+
+
+async def _confirm_turn_only_script(
+    idx: int, ces: ces_server.FakeCesConnection
+):
+    await ces.wait_for(lambda m: "config" in m)
+    if idx == 0:
+        await ces.send({"sessionOutput": {"turnCompleted": True}})
+    await ces.closed.wait()
+
+
+async def _start_replaying_rollover(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws = await _open_confirmed_goaway(h, gate, started)
+    await gws.call._backend.send_audio(b"\x11" * 16000)
+    gate.set()
+    await h.wait_until(lambda: gws.call._backend._rollover.replaying)
+    return gws, h.ces_server.connections[0], h.ces_server.connections[1]
+
+
+async def _run_agent_end_during_rollover(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(script=_confirm_turn_only_script)
+    ) as h:
+        _, ces0, ces1 = await _start_replaying_rollover(h, gate, started)
+        await ces0.send_audio(1600)
+        await ces0.send({"endSession": {}})
+        await h.wait_until(lambda: h.genesys.audio_bytes() >= 1600)
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=0.5,
+        )
+        await asyncio.wait_for(ces1.closed.wait(), 2.0)
+        end_ev = next(e for e in h.logs.events if e.log_type == "call_end")
+        return (
+            dict(
+                new_closed=ces1.closed.is_set(),
+                new_hc=_has_half_close(ces1.received),
+                audio_sent=h.genesys.audio_bytes(),
+                disc_reason=h.call_outcome()["disc_reason"],
+                end_cause=h.call_outcome()["end_cause"],
+                end_kind=end_ev.record.get("end_kind"),
+                records=_rollover_logs(h.logs),
+            ),
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_agent_end_during_rollover_cancels_rollover_and_finishes(
+    monkeypatch,
+):
+    """Old-socket endSession while ROLLING cancels rollover and drains."""
+    out, logs = await asyncio.wait_for(
+        _run_agent_end_during_rollover(monkeypatch), 5.0
+    )
+    logs.verify_events(["ces_recv_goaway", "ces_goaway_rollover", "call_end"])
+    want = dict(
+        new_closed=True,
+        new_hc=False,
+        audio_sent=1600,
+        disc_reason="completed",
+        end_cause="agent_end",
+        end_kind="end",
+        records=[("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)

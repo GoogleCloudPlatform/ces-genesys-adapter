@@ -2363,3 +2363,132 @@ async def test_restart_warn_keeps_listener_and_flush_send_error_ends():
         state=_S.CLOSED,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _wrap_stop_with_hangup(call) -> None:
+    orig_stop = call._pacer.stop
+    fired = False
+
+    async def stop_and_hangup():
+        nonlocal fired
+        if not fired:
+            fired = True
+            await call.hangup(send_closed=True)
+        await orig_stop()
+
+    call._pacer.stop = stop_and_hangup
+
+
+async def _run_fail_mid_call_skips_disc_after_close() -> dict[str, object]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces0 = h.ces_server.connections[0]
+        await ces0.send_audio(160)
+        await h.wait_until(lambda: gws.call._backend._active.confirmed)
+        _wrap_stop_with_hangup(gws.call)
+        await ces0.connection.close(1007, "unsupported")
+        await _wait_call_end(h)
+        return dict(
+            disc_n=len(h.genesys.messages("disconnect")),
+            closed_n=len(h.genesys.messages("closed")),
+            end_cause=h.call_outcome()["end_cause"],
+            end_code=h.call_outcome()["end_code"],
+            state=gws.call.state,
+        )
+
+
+def _trace_rollover(call, order: list[str], repl_aborted: list[bool]) -> None:
+    orig_rollover = call._backend.rollover
+
+    async def traced_rollover():
+        try:
+            await orig_rollover()
+        finally:
+            repl_aborted.append(call._backend._pending is None)
+            order.append("rollover_unwound")
+
+    call._backend.rollover = traced_rollover
+
+
+def _trace_drain(call, order: list[str]) -> None:
+    orig_drain = call._drain_pacer_for_end
+
+    async def traced_drain():
+        order.append("drain_started")
+        await orig_drain()
+
+    call._drain_pacer_for_end = traced_drain
+
+
+async def _start_traced_replaying_rollover(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws = await h.start_v2(connect=_stall_second_connect(h, gate, started))
+    await h.exchange(harness.open_frame(), until="opened")
+    await h.ces_server.connections[0].send_audio(160)
+    await h.wait_until(lambda: gws.call._backend._active.confirmed)
+    return gws
+
+
+async def _finish_traced_agent_end(
+    h: harness.AdapterTestHarness, gws, gate: asyncio.Event
+) -> bool:
+    await gws.call._backend.send_audio(b"\x11" * 16000)
+    gate.set()
+    await h.wait_until(lambda: gws.call._backend._rollover.replaying)
+    ces1 = h.ces_server.connections[1]
+    await h.ces_server.connections[0].send({"endSession": {}})
+    await h.wait_until(
+        lambda: any(e.log_type == "call_end" for e in h.logs.events), step_s=0.5
+    )
+    await asyncio.wait_for(ces1.closed.wait(), 2.0)
+    return ces1.closed.is_set()
+
+
+async def _run_rollover_cancel_precedes_drain() -> dict[str, object]:
+    gate, started = asyncio.Event(), asyncio.Event()
+    order: list[str] = []
+    repl_aborted: list[bool] = []
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await _start_traced_replaying_rollover(h, gate, started)
+        _trace_rollover(gws.call, order, repl_aborted)
+        _trace_drain(gws.call, order)
+        await h.trigger_goaway(0)
+        await asyncio.wait_for(started.wait(), 2.0)
+        new_closed = await _finish_traced_agent_end(h, gws, gate)
+        return dict(
+            order=order,
+            repl_aborted=repl_aborted,
+            new_closed=new_closed,
+            end_cause=h.call_outcome()["end_cause"],
+        )
+
+
+async def _run_skip_disc_and_cancel_order():
+    return dict(
+        skip_disc=await _run_fail_mid_call_skips_disc_after_close(),
+        cancel_order=await _run_rollover_cancel_precedes_drain(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_fail_mid_call_skips_disc_and_rollover_cancel_before_drain():
+    """Failure skips disconnect after close; rollover unwind precedes drain."""
+    out = await asyncio.wait_for(_run_skip_disc_and_cancel_order(), 5.0)
+    want = dict(
+        skip_disc=dict(
+            disc_n=0,
+            closed_n=1,
+            end_cause="backend_error",
+            end_code="1007",
+            state=_S.CLOSED,
+        ),
+        cancel_order=dict(
+            order=["rollover_unwound", "drain_started"],
+            repl_aborted=[True],
+            new_closed=True,
+            end_cause="agent_end",
+        ),
+    )
+    harness.verify_contract_terms(out, expected=want)

@@ -779,3 +779,95 @@ async def test_duration_limit_fires_at_3540s_with_sys_error_no_warning(
         ces_closed=True,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _stall_second_config_send(
+    h: harness.AdapterTestHarness, stalled: asyncio.Event
+):
+    async def connect(uri: str, **kwargs):
+        idx = h.connect_calls
+        ws = await h.ces_connect(uri, **kwargs)
+        if idx == 1:
+
+            async def stall_send(data):
+                del data
+                stalled.set()
+                await asyncio.Event().wait()
+
+            ws.send = stall_send
+        return ws
+
+    return connect
+
+
+async def _enter_rolling_near_limit(
+    h: harness.AdapterTestHarness, stalled: asyncio.Event
+):
+    gws = await h.start_v2(connect=_stall_second_config_send(h, stalled))
+    await h.exchange(harness.open_frame(), until="opened")
+    await h.ces_server.connections[0].send_audio(160)
+    await h.wait_until(lambda: h.genesys.audio_bytes() >= 160)
+    await h.clock.advance(3539.5)
+    await h.trigger_goaway(0)
+    await asyncio.wait_for(stalled.wait(), 2.0)
+    return gws
+
+
+async def _trigger_limit_during_rollover(
+    h: harness.AdapterTestHarness, gws
+) -> dict[str, object]:
+    ces0, ces1 = h.ces_server.connections[0], h.ces_server.connections[1]
+    state_before = gws.call.state.value
+    await h.clock.advance(0.5)
+    await h.wait_until(
+        lambda: any(e.log_type == "call_end" for e in h.logs.events), step_s=0.1
+    )
+    await asyncio.wait_for(ces1.closed.wait(), 2.0)
+    await h.wait_until(ces0.closed.is_set, step_s=0.5)
+    outcomes = [
+        e.record.get("outcome")
+        for e in h.logs.events
+        if e.log_type == "ces_goaway_rollover"
+    ]
+    return dict(
+        state_before=state_before,
+        new_closed=ces1.closed.is_set(),
+        new_half_close=any("clientHalfClose" in m for m in ces1.received),
+        rollover_outcomes=outcomes,
+        disc_reason=h.call_outcome()["disc_reason"],
+        disc_vars=h.call_outcome()["disc_vars"],
+        end_cause=h.call_outcome()["end_cause"],
+        end_sys_error=h.call_outcome()["end_sys_error"],
+    )
+
+
+async def _run_duration_limit_while_rolling(monkeypatch):
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    monkeypatch.setattr(call_session, "ROLLOVER_VETO_WINDOW_S", 0.1)
+    stalled = asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await _enter_rolling_near_limit(h, stalled)
+        return await _trigger_limit_during_rollover(h, gws), h.logs
+
+
+@pytest.mark.asyncio
+async def test_duration_limit_while_rolling_cancels_rollover_and_ends_call(
+    monkeypatch,
+):
+    """Duration limit while ROLLING cancels rollover, aborts repl, ends."""
+    out, logs = await asyncio.wait_for(
+        _run_duration_limit_while_rolling(monkeypatch), 5.0
+    )
+    logs.verify_events(["ces_recv_goaway", "ces_goaway_rollover", "call_end"])
+    se = base.SYS_ERROR_CALL_DURATION_LIMIT
+    want = dict(
+        state_before="rolling",
+        new_closed=True,
+        new_half_close=False,
+        rollover_outcomes=["cancelled"],
+        disc_reason="completed",
+        disc_vars={"SYS_ERROR": se},
+        end_cause="duration_limit",
+        end_sys_error=se,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
