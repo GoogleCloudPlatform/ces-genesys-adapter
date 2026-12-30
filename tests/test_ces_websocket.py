@@ -929,5 +929,91 @@ async def test_open_stalled_in_setup_aborts_at_attempt_cap(
     )
 
 
+async def _run_send_audio_fault(fault: Exception) -> Exception | None:
+    async def fail(msg: str | bytes) -> None:
+        if '"audio"' in str(msg):
+            raise fault
+
+    tr = ces_server.FakeCesTransport(on_send=fail)
+    be, _ = await _open_fake_transport(tr)
+    try:
+        await be.send_audio(b"\xff" * 160)
+    except base.BackendSendError as err:
+        return err
+    finally:
+        await _stop_active_slot(be)
+    return None
+
+
+@pytest.mark.asyncio
+async def test_send_audio_wraps_non_close_transport_error_in_fixed_send_error(
+    log_capture,
+):
+    """Wraps non-close send_audio error in fixed BackendSendError."""
+    err = await asyncio.wait_for(
+        _run_send_audio_fault(RuntimeError("secret-detail")), 5.0
+    )
+    log_capture.verify_events(["ces_send_audio_error"])
+    assert isinstance(err, base.BackendSendError), log_capture.dump_once()
+    harness.verify_contract_terms(
+        {
+            "error_type": err.error_type,
+            "caller_message": err.caller_message,
+            "leaked_in_err": "secret-detail" in str(err),
+            "error_logs": sum(e.level == "ERROR" for e in log_capture.events),
+        },
+        expected={
+            "error_type": "AUDIO_SEND_FAILURE",
+            "caller_message": base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+            "leaked_in_err": False,
+            "error_logs": 1,
+        },
+        logs=log_capture,
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_audio_on_closed_socket_logs_close_code_only(log_capture):
+    """Closed send_audio suppresses error and logs only close code."""
+    err = await asyncio.wait_for(
+        _run_send_audio_fault(_ws_close_err(code=1006, reason="secret-detail")),
+        5.0,
+    )
+    log_capture.verify_events(["ces_send_audio_closed"])
+    harness.verify_contract_terms(
+        {
+            "err": err,
+            "code": log_capture.events[-1].record.get("code"),
+            "error_logs": sum(e.level == "ERROR" for e in log_capture.events),
+        },
+        expected={"err": None, "code": 1006, "error_logs": 0},
+        logs=log_capture,
+    )
+    harness.verify_log_absent(log_capture, text="secret-detail")
+
+
+async def _run_send_dtmf(digit: str) -> dict:
+    tr = ces_server.FakeCesTransport()
+    be, _ = await _open_fake_transport(tr)
+    try:
+        await be.send_dtmf(digit)
+        return json.loads(tr.sent[-1])
+    finally:
+        await _stop_active_slot(be)
+
+
+@pytest.mark.asyncio
+async def test_send_dtmf_sends_realtime_input_dtmf_frame_without_logging_digit(
+    log_capture,
+):
+    """send_dtmf sends realtimeInput.dtmf JSON and never logs the digit."""
+    frame = await asyncio.wait_for(_run_send_dtmf("*"), 5.0)
+    assert frame == {"realtimeInput": {"dtmf": "*"}}, log_capture.dump_once()
+    harness.verify_log_absent(log_capture, text="*")
+    assert (
+        sum(e.level in ("WARNING", "ERROR") for e in log_capture.events) == 0
+    ), log_capture.dump_once()
+
+
 if __name__ == "__main__":
     unittest.main()
