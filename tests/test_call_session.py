@@ -2280,3 +2280,86 @@ def test_rollover_loop_exit_with_end_pending_clears_rolling_buffer():
     out = _run_loop_exit_with_end_pending()
     want = dict(state=_S.ACTIVE, rolling_bytes=0, active_flag=False)
     harness.verify_contract_terms(out, expected=want)
+
+
+def _fail_input_transport() -> ces_server.FakeCesTransport:
+    async def on_send(msg: str | bytes) -> None:
+        if isinstance(msg, str) and '"realtimeInput"' in msg:
+            raise RuntimeError("flush-transport-failure")
+
+    return ces_server.FakeCesTransport(on_send=on_send)
+
+
+def _dial_failing_repl(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    async def connect(uri: str, **kwargs):
+        if h.connect_calls >= 1:
+            started.set()
+            await gate.wait()
+            return _fail_input_transport()
+        return await h.ces_connect(uri, **kwargs)
+
+    return connect
+
+
+async def _open_confirmed_and_abort(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws = await h.start_v2(connect=_dial_failing_repl(h, gate, started))
+    await h.exchange(harness.open_frame(), until="opened")
+    ces0 = h.ces_server.connections[0]
+    await ces0.send_audio(160)
+    await h.wait_until(lambda: gws.call._backend._active.confirmed)
+    ces0.connection.transport.abort()
+    await asyncio.wait_for(started.wait(), 2.0)
+    return gws
+
+
+async def _trigger_flush_send_error(
+    h: harness.AdapterTestHarness, gws, gate: asyncio.Event
+) -> dict[str, object]:
+    listen_alive = not gws.call._listen_task.done()
+    await gws.call.send_audio(b"\x55" * 80800)
+    gate.set()
+    await _wait_call_end(h)
+    drops = [
+        (e.record.get("buffer"), e.record.get("dropped_bytes"))
+        for e in h.logs.events
+        if e.log_type == "input_buffer_dropped"
+    ]
+    return dict(
+        listen_alive=listen_alive,
+        drops=drops,
+        end_cause=h.call_outcome()["end_cause"],
+        end_code=h.call_outcome()["end_code"],
+        disc_info=h.call_outcome()["disc_info"],
+        readiness_errors=h.call_outcome()["readiness_errors"],
+        state=gws.call.state,
+    )
+
+
+async def _run_restart_warn_and_flush_send_error():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await _open_confirmed_and_abort(h, gate, started)
+        return await _trigger_flush_send_error(h, gws, gate), h.logs
+
+
+@pytest.mark.asyncio
+async def test_restart_warn_keeps_listener_and_flush_send_error_ends():
+    """RESTART_WARN keeps listener alive; flush send error logs drop & ends."""
+    out, logs = await asyncio.wait_for(
+        _run_restart_warn_and_flush_send_error(), 5.0
+    )
+    logs.verify_events(["input_buffer_dropped", "call_end"])
+    want = dict(
+        listen_alive=True,
+        drops=[("rolling", 800)],
+        end_cause="backend_error",
+        end_code=None,
+        disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        readiness_errors=0,
+        state=_S.CLOSED,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
