@@ -28,6 +28,7 @@ from websockets.asyncio import server as ws_server
 _TIMEOUT_S = 5.0
 _HTTP = {"http_429": 429}
 _CES_MODES = {"http_429": frozenset({"before_effect"})}
+_CLOSE_WHEN = frozenset({"config", "after_opened"})
 
 # A CES script receives the connection index and the connection, and plays
 # the server side of the scenario.
@@ -88,6 +89,8 @@ class FakeCesServer:
         self.connections: list[FakeCesConnection] = []
         self._server = None
         self._faults: list[_CesFault] = []
+        self._close_first: tuple[int, str, str] | None = None
+        self.release_first_close = asyncio.Event()
 
     @property
     def base_url(self) -> str:
@@ -101,6 +104,7 @@ class FakeCesServer:
         return self
 
     async def __aexit__(self, *exc_info) -> None:
+        self.release_first_close.set()
         self._server.close()
         await self._server.wait_closed()
 
@@ -123,8 +127,40 @@ class FakeCesServer:
         index = len(self.connections)
         self.connections.append(ces)
         reader = asyncio.create_task(ces.read_forever())
-        await self._script(index, ces)
+        if index == 0 and self._close_first is not None:
+            await self._run_close_first(ces)
+        else:
+            await self._script(index, ces)
         await reader
+
+    async def _run_close_first(self, ces: FakeCesConnection) -> None:
+        code, reason, when = self._close_first
+        await ces.wait_for(lambda m: "config" in m)
+        if when == "after_opened":
+            await self.release_first_close.wait()
+        if code == 1006:
+            ces.connection.transport.abort()
+        else:
+            await ces.connection.close(code, reason)
+        await ces.closed.wait()
+
+    def close_first_socket(
+        self, code: int, reason: str = "", *, when: str = "config"
+    ) -> "FakeCesServer":
+        """Closes socket 0 with `(code, reason)` on config or after opened."""
+        if when not in _CLOSE_WHEN:
+            raise ValueError(f"Invalid close_first_socket when: {when!r}")
+        self._close_first = (code, reason, when)
+        if when == "config":
+            self.release_first_close.set()
+        else:
+            self.release_first_close.clear()
+        return self
+
+    @property
+    def close_first_when(self) -> str | None:
+        """Returns configured `close_first_socket` phase, or None."""
+        return self._close_first[2] if self._close_first is not None else None
 
     def arm_fault(
         self, kind: str, mode: str = "before_effect"

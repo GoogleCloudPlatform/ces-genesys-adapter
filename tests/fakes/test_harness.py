@@ -31,7 +31,9 @@ from tests.fakes.clock import FakeClock
 from tests.fakes.genesys_peer import FakeGenesysSocket
 from tests.fakes.harness import AdapterTestHarness
 from tests.fakes.harness import ANY
+from tests.fakes.harness import HarnessConfig
 from tests.fakes.harness import StepContract
+from tests.fakes.harness import verify_contract_terms
 from tests.fakes.telemetry import LogCapture
 
 _ASYNC_TIMEOUT_S = 5.0
@@ -236,3 +238,183 @@ async def test_harness_fails_on_swallowed_wire_violation(sink):
         async with AdapterTestHarness.ces_default().with_log_sink(sink) as h:
             with contextlib.suppress(AssertionError):
                 await h.genesys.send(_BAD_ERR)
+
+
+async def _exercise_stall_config(sink: io.StringIO) -> dict[str, object]:
+    cfg = HarnessConfig(connect_fault="stall_config", log_sink=sink)
+    async with AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            ws = await h.ces_connect(h.ces_server.base_url)
+            send_task = asyncio.create_task(ws.send('{"config":{}}'))
+            await asyncio.wait_for(h.config_stalled.wait(), _ASYNC_TIMEOUT_S)
+            still_stalled = not send_task.done()
+            ws.transport.abort()
+            send_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await send_task
+            return dict(
+                stalled=still_stalled,
+                aborts=h.ces_aborts,
+                before_closed=h.aborted_before_closed,
+            )
+
+
+async def _exercise_close_first_socket(sink: io.StringIO) -> dict[str, object]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).close_first_socket(1011, "RESOURCE_EXHAUSTED", when="config")
+    async with h:
+        async with h.ces_server:
+            ws = await h.ces_connect(h.ces_server.base_url)
+            await ws.send('{"config":{}}')
+            with pytest.raises(
+                websockets.exceptions.ConnectionClosedError
+            ) as e:
+                await ws.send('{"realtimeInput":{}}')
+            rcvd = e.value.rcvd
+            return dict(
+                code=rcvd.code if rcvd else None,
+                reason=rcvd.reason if rcvd else None,
+            )
+
+
+async def _exercise_tracker_full(sink: io.StringIO) -> dict[str, object]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).with_tracker_full(cap=3)
+    async with h:
+        extra = h.clock.sleep(0)
+        accepted = h.tracker.try_submit(extra, name="hangup_finish")
+        active = h.tracker.active_count
+        closed = extra.cr_frame is None
+    return dict(
+        active=active,
+        extra_accepted=accepted,
+        coro_closed=closed,
+        after_exit=h.tracker.active_count,
+    )
+
+
+async def _exercise_slow_ces_close(sink: io.StringIO) -> dict[str, object]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).with_slow_ces_close()
+    async with h:
+        async with h.ces_server:
+            ws = await h.ces_connect(h.ces_server.base_url)
+            close_task = asyncio.create_task(ws.close())
+            await h.wait_until(h.ces_close_started.is_set)
+            for _ in range(50):
+                await h.clock.sleep(0)
+            blocked = not close_task.done()
+            h.release_ces_close()
+            await h.wait_until(close_task.done)
+            return dict(blocked=blocked, done=close_task.done())
+
+
+async def _exercise_send_order_tap(sink: io.StringIO) -> list[str]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).with_send_order_tap()
+    async with h:
+        async with h.ces_server:
+            ws = await h.ces_connect(h.ces_server.base_url)
+            await h.genesys.send(_OPENED)
+            await ws.send('{"clientHalfClose":{}}')
+            await ws.close()
+            return list(h.send_order)
+
+
+async def _exercise_slow_genesys_send(sink: io.StringIO) -> dict[str, object]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).with_slow_genesys_send("opened")
+    async with h:
+        send_task = asyncio.create_task(h.genesys.send(_OPENED))
+        await h.wait_until(h.genesys_send_paused.is_set)
+        done_while_paused = send_task.done()
+        sent_before = len(h.genesys.messages("opened"))
+        h.release_genesys_send()
+        await h.wait_until(send_task.done)
+        return dict(
+            done_while_paused=done_while_paused,
+            sent_before=sent_before,
+            sent_after=len(h.genesys.messages("opened")),
+        )
+
+
+async def _exercise_connect_statuses(sink: io.StringIO) -> dict[str, object]:
+    h = AdapterTestHarness.ces_default(
+        HarnessConfig(log_sink=sink)
+    ).with_connect_statuses(403)
+    async with h:
+        async with h.ces_server:
+            with pytest.raises(websockets.exceptions.InvalidStatus) as exc:
+                await h.ces_connect(h.ces_server.base_url)
+            ws = await h.ces_connect(h.ces_server.base_url)
+            await ws.close()
+            return dict(
+                status=exc.value.response.status_code, calls=h.connect_calls
+            )
+
+
+@pytest.mark.asyncio
+async def test_preset_stall_config_blocks_config_and_tracks_abort(sink):
+    """stall_config blocks the config send and records pre-closed abort."""
+    actual = await _exercise_stall_config(sink)
+    verify_contract_terms(
+        actual, expected=dict(stalled=True, aborts=1, before_closed=True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_preset_close_first_socket_delivers_real_server_close(sink):
+    """close_first_socket closes socket 0 on config with real code/reason."""
+    actual = await _exercise_close_first_socket(sink)
+    verify_contract_terms(
+        actual, expected=dict(code=1011, reason="RESOURCE_EXHAUSTED")
+    )
+
+
+@pytest.mark.asyncio
+async def test_preset_with_tracker_full_fills_cap_and_drains_on_exit(sink):
+    """with_tracker_full fills cap slots, rejects overflow, drains cleanly."""
+    actual = await _exercise_tracker_full(sink)
+    verify_contract_terms(
+        actual,
+        expected=dict(
+            active=3, extra_accepted=False, coro_closed=True, after_exit=0
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_preset_with_slow_ces_close_gates_close_until_released(sink):
+    """with_slow_ces_close holds ws.close until release_ces_close runs."""
+    actual = await _exercise_slow_ces_close(sink)
+    verify_contract_terms(actual, expected=dict(blocked=True, done=True))
+
+
+@pytest.mark.asyncio
+async def test_preset_with_send_order_tap_records_cross_leaf_order(sink):
+    """with_send_order_tap records Genesys frames and CES close in order."""
+    order = await _exercise_send_order_tap(sink)
+    verify_contract_terms(
+        dict(order=order),
+        expected=dict(order=["genesys:opened", "ces:half_close", "ces:close"]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_preset_with_slow_genesys_send_pauses_frame_until_released(sink):
+    """with_slow_genesys_send pauses matching frame until released."""
+    actual = await _exercise_slow_genesys_send(sink)
+    want = dict(done_while_paused=False, sent_before=0, sent_after=1)
+    verify_contract_terms(actual, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_preset_with_connect_statuses_rejects_then_connects(sink):
+    """with_connect_statuses raises InvalidStatus then connects normally."""
+    actual = await _exercise_connect_statuses(sink)
+    verify_contract_terms(actual, expected=dict(status=403, calls=2))

@@ -15,11 +15,18 @@
 """Test harness coordinating fakes, health, log capture, and contracts."""
 
 import asyncio
+import collections
 from collections.abc import Mapping, Sequence
 import contextlib
 import dataclasses
+import json
 from typing import Any, TextIO
 
+import websockets
+from websockets import datastructures as ws_ds
+from websockets import http11 as ws_http11
+
+from src import detached_tasks as dt_lib
 from src import health
 from tests.fakes.ces_server import CesScript
 from tests.fakes.ces_server import FakeCesConnection
@@ -31,6 +38,44 @@ from tests.fakes.telemetry import ERR_LEVELS
 from tests.fakes.telemetry import LogCapture
 
 ANY: Any = object()
+_DEPLOY = "projects/p1/locations/us/apps/app1/deployments/dep1"
+_PCMU = [
+    {"type": "audio", "format": "PCMU", "channels": ["external"], "rate": 8000}
+]
+_CONNECT_FAULTS = frozenset({"stall_config"})
+
+
+def open_frame(*, conv_id="conv-1", iv=None, seq=1) -> dict[str, Any]:
+    """Builds a valid AudioHook v2 `open` frame for harness tests."""
+    variables = {"_deployment_id": _DEPLOY} if iv is None else dict(iv)
+    params = {
+        "conversationId": conv_id,
+        "media": _PCMU,
+        "inputVariables": variables,
+    }
+    return {
+        "version": "2",
+        "type": "open",
+        "seq": seq,
+        "id": "g",
+        "parameters": params,
+    }
+
+
+def close_frame(*, seq=2) -> dict[str, Any]:
+    """Builds a valid AudioHook v2 `close` frame for harness tests."""
+    params = {"reason": "end"}
+    return {
+        "version": "2",
+        "type": "close",
+        "seq": seq,
+        "id": "g",
+        "parameters": params,
+    }
+
+
+async def _wait_gate(gate: asyncio.Event) -> None:
+    await gate.wait()
 
 
 async def _noop_script(index: int, ces: FakeCesConnection) -> None:
@@ -44,6 +89,14 @@ class HarnessConfig:
     script: CesScript | None = None
     logger_name: str = "src"
     log_sink: TextIO | None = None
+    connect_fault: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.connect_fault is not None
+            and self.connect_fault not in _CONNECT_FAULTS
+        ):
+            raise ValueError(f"Unknown connect_fault: {self.connect_fault!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,9 +167,29 @@ class AdapterTestHarness:
         self.health = health.HealthChecker()
         self.logs = LogCapture(cfg.logger_name, sink=cfg.log_sink)
         self._tasks: list[asyncio.Task[Any]] = []
-        self._entered = self._failed = self._closed = False
+        self._entered = False
+        self._failed = False
+        self._closed = False
         self._last_cp = self.checkpoint()
         self._last_log_idx = 0
+        self._connect_fault = cfg.connect_fault
+        self._connect_statuses: collections.deque[int] = collections.deque()
+        self._slow_ces_close = False
+        self._slow_genesys_frame: str | None = None
+        self._tap_send_order = False
+        self._tracker_full_cap: int | None = None
+        self._tracker_gate = asyncio.Event()
+        self.tracker: dt_lib.DetachedTaskTracker | None = None
+        self.connect_calls = 0
+        self.ces_aborts = 0
+        self.aborted_before_closed = False
+        self.config_stalled = asyncio.Event()
+        self._release_stall = asyncio.Event()
+        self.ces_close_started = asyncio.Event()
+        self._release_ces_close = asyncio.Event()
+        self.genesys_send_paused = asyncio.Event()
+        self._release_genesys_send = asyncio.Event()
+        self.send_order: list[str] = []
 
     @classmethod
     def ces_default(
@@ -130,6 +203,160 @@ class AdapterTestHarness:
         self._require_arrange()
         self.logs = LogCapture(self._logger_name, sink=sink)
         return self
+
+    def close_first_socket(
+        self, code: int, reason: str = "", *, when: str = "config"
+    ) -> "AdapterTestHarness":
+        """Closes socket 0 with `(code, reason)` at `when`.
+
+        Under `when='config'`, `_instrument_ces_socket` awaits
+        `ws.wait_closed()` after sending `config` to deterministically force
+        the pre-confirm close interleaving.
+        """
+        self._require_arrange()
+        self.ces_server.close_first_socket(code, reason, when=when)
+        return self
+
+    def trigger_first_close(self) -> None:
+        """Releases an armed `close_first_socket(..., when='after_opened')`."""
+        self.ces_server.release_first_close.set()
+
+    def with_tracker_full(self, cap: int = 200) -> "AdapterTestHarness":
+        """Pre-fills the harness `DetachedTaskTracker` to `cap` on enter."""
+        self._require_arrange()
+        self._tracker_full_cap = cap
+        return self
+
+    def with_slow_ces_close(self) -> "AdapterTestHarness":
+        """Gates CES client `ws.close()` until `release_ces_close()` runs."""
+        self._require_arrange()
+        self._slow_ces_close = True
+        return self
+
+    def release_ces_close(self) -> None:
+        """Unblocks a gated slow CES `ws.close()`."""
+        self._release_ces_close.set()
+
+    def with_send_order_tap(self) -> "AdapterTestHarness":
+        """Records ordered Genesys frame sends and CES half-close/close."""
+        self._require_arrange()
+        self._tap_send_order = True
+        return self
+
+    def with_slow_genesys_send(self, frame_type: str) -> "AdapterTestHarness":
+        """Pauses the first Genesys send of `frame_type` until released."""
+        self._require_arrange()
+        self._slow_genesys_frame = frame_type
+        return self
+
+    def release_genesys_send(self) -> None:
+        """Unblocks a paused Genesys frame send."""
+        self._release_genesys_send.set()
+
+    def with_connect_statuses(self, *statuses: int) -> "AdapterTestHarness":
+        """Rejects initial `ces_connect` attempts with HTTP `statuses`."""
+        self._require_arrange()
+        self._connect_statuses = collections.deque(statuses)
+        return self
+
+    async def ces_connect(self, uri: str, **kwargs: Any) -> Any:
+        """Leaf CES WebSocket connector wired with armed harness presets."""
+        self.connect_calls += 1
+        if self._connect_statuses:
+            status = self._connect_statuses.popleft()
+            raise websockets.exceptions.InvalidStatus(
+                ws_http11.Response(status, "Err", ws_ds.Headers())
+            )
+        ws = await websockets.connect(uri, **kwargs)
+        self._instrument_ces_socket(ws)
+        return ws
+
+    def _instrument_ces_socket(self, ws: Any) -> None:
+        orig_abort = ws.transport.abort
+
+        def tracked_abort() -> None:
+            self.ces_aborts += 1
+            if not self.genesys.messages("closed"):
+                self.aborted_before_closed = True
+            orig_abort()
+
+        ws.transport.abort = tracked_abort
+        orig_send = ws.send
+
+        async def wrapped_send(data: str | bytes) -> None:
+            if (
+                self._tap_send_order
+                and isinstance(data, str)
+                and '"clientHalfClose"' in data
+            ):
+                self.send_order.append("ces:half_close")
+            if (
+                self._connect_fault == "stall_config"
+                and isinstance(data, str)
+                and '"config"' in data
+            ):
+                self.config_stalled.set()
+                await self._release_stall.wait()
+            await orig_send(data)
+            if (
+                self.connect_calls == 1
+                and self.ces_server.close_first_when == "config"
+                and isinstance(data, str)
+                and '"config"' in data
+            ):
+                await ws.wait_closed()
+
+        ws.send = wrapped_send
+        orig_close = ws.close
+
+        async def wrapped_close(*args: Any, **kwargs: Any) -> None:
+            if self._tap_send_order:
+                self.send_order.append("ces:close")
+            if self._slow_ces_close:
+                self.ces_close_started.set()
+                await self._release_ces_close.wait()
+            await orig_close(*args, **kwargs)
+
+        ws.close = wrapped_close
+
+    async def wait_until(self, pred, *, step_s: float = 0.0) -> None:
+        """Drives loop and optional virtual clock until `pred()` holds."""
+        for _ in range(3000):
+            if pred():
+                return
+            if step_s and self.clock.pending_timers:
+                await self.clock.advance(step_s)
+            else:
+                await self.clock.sleep(0)
+        raise TimeoutError("Condition not met within wait_until budget")
+
+    def call_outcome(self) -> dict[str, Any]:
+        """Returns flat summary of Genesys frames, logs, and readiness."""
+        ends = [e.record for e in self.logs.events if e.log_type == "call_end"]
+        disconnects = self.genesys.messages("disconnect")
+        params = disconnects[0]["parameters"] if disconnects else {}
+        events = self.health.ces_metrics.events
+        retries = [
+            e.record.get("code")
+            for e in self.logs.events
+            if e.log_type == "backend_open_retry"
+        ]
+        warnings = sum(1 for e in self.logs.events if e.level == "WARNING")
+        return dict(
+            opened=len(self.genesys.messages("opened")),
+            closed=len(self.genesys.messages("closed")),
+            disc_reason=params.get("reason"),
+            disc_info=params.get("info"),
+            disc_vars=params.get("outputVariables"),
+            end_cause=ends[0].get("cause") if ends else None,
+            end_code=ends[0].get("code") if ends else None,
+            end_sys_error=ends[0].get("sys_error") if ends else None,
+            end_n=len(ends),
+            retries=retries,
+            warnings=warnings,
+            readiness_events=len(events),
+            readiness_errors=sum(1 for _, err, _ in events if err),
+        )
 
     def with_fault(
         self, target: str, kind: str, mode: str | None = None
@@ -146,9 +373,42 @@ class AdapterTestHarness:
     async def __aenter__(self) -> "AdapterTestHarness":
         self.logs.attach()
         self._entered = True
+        if self._tracker_full_cap is not None:
+            self.tracker = dt_lib.DetachedTaskTracker(
+                cap=self._tracker_full_cap, clock=self.clock
+            )
+            for _ in range(self._tracker_full_cap):
+                self.tracker.try_submit(
+                    _wait_gate(self._tracker_gate), name="hangup_finish"
+                )
+        if self._tap_send_order or self._slow_genesys_frame is not None:
+            self._install_genesys_send_hooks()
         self._last_cp = self.checkpoint()
         self._last_log_idx = len(self.logs.events)
         return self
+
+    def _install_genesys_send_hooks(self) -> None:
+        orig_send = self.genesys.send
+        paused_once = False
+
+        async def hooked_send(data: str | bytes) -> None:
+            nonlocal paused_once
+            frame_type = (
+                json.loads(data).get("type") if isinstance(data, str) else None
+            )
+            if self._tap_send_order and frame_type:
+                self.send_order.append(f"genesys:{frame_type}")
+            if (
+                not paused_once
+                and self._slow_genesys_frame is not None
+                and frame_type == self._slow_genesys_frame
+            ):
+                paused_once = True
+                self.genesys_send_paused.set()
+                await self._release_genesys_send.wait()
+            await orig_send(data)
+
+        self.genesys.send = hooked_send
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         self._failed = self._failed or exc_type is not None
@@ -164,11 +424,11 @@ class AdapterTestHarness:
 
     def checkpoint(self) -> Checkpoint:
         """Captures a payload-free state snapshot without mutating state."""
-        evs = self.health.ces_metrics.events
+        events = self.health.ces_metrics.events
         return Checkpoint(
             open_ces_sockets=self.ces_server.open_socket_count,
-            readiness_error_count=sum(1 for _, err, _ in evs if err),
-            readiness_latency_count=len(evs),
+            readiness_error_count=sum(1 for _, err, _ in events if err),
+            readiness_latency_count=len(events),
             disconnect_count=len(self.genesys.messages("disconnect")),
             wire_violation_count=len(self.genesys.violations),
         )
@@ -227,11 +487,18 @@ class AdapterTestHarness:
             self.logs.detach()
 
     async def _stop_resources(self) -> None:
+        self._release_stall.set()
+        self._release_ces_close.set()
+        self._release_genesys_send.set()
+        self.ces_server.release_first_close.set()
+        self._tracker_gate.set()
         for task in self._tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._tasks.clear()
+        if self.tracker is not None:
+            await self.tracker.drain(1.0)
         self.clock.cancel_pending()
         self.genesys.end()
 
