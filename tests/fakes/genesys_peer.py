@@ -73,6 +73,7 @@ class FakeGenesysSocket:
     def __init__(self):
         self.state = protocol.State.OPEN
         self.sent: list[str | bytes] = []
+        self.closed_codes: list[tuple[int, str]] = []
         self.violations: list[str] = []
         self._inbound: asyncio.Queue[str | bytes | BaseException | None] = (
             asyncio.Queue()
@@ -111,6 +112,11 @@ class FakeGenesysSocket:
         if isinstance(message, dict):
             message = json.dumps(message)
         self._inbound.put_nowait(message)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        """Closes the fake socket and records the close code and reason."""
+        self.closed_codes.append((code, reason))
+        self.end()
 
     def end(self) -> None:
         """Closes the socket the way Genesys does after `disconnect`."""

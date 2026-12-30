@@ -860,6 +860,8 @@ async def _run_hanging_open_3s_bound(
     mid_state = session.state
     await clk.advance(0.01)
     ok = await asyncio.wait_for(task, timeout=1.0)
+    link._cancel_timed_close()
+    await clk.sleep(0)
     return _setup_outcome(
         session=session,
         sock=sock,

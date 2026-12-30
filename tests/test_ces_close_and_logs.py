@@ -31,6 +31,7 @@ from websockets import protocol as ws_protocol
 from src import call_session
 from src import detached_tasks
 from src import genesys_ws
+from src import redaction
 from src import settings
 from src.backends import base
 from src.backends import ces_websocket
@@ -425,9 +426,11 @@ async def test_close_or_drop_during_setup_fail_disconnect_emits_one_end(
 _QUOTA = base.SYS_ERROR_RESOURCE_EXHAUSTED
 
 
-def _http_err(status: int) -> websockets.exceptions.InvalidStatus:
+def _http_err(
+    status: int, reason: str | None = None
+) -> websockets.exceptions.InvalidStatus:
     return websockets.exceptions.InvalidStatus(
-        ws_http11.Response(status, f"HTTP {status}", ws_ds.Headers())
+        ws_http11.Response(status, reason or f"HTTP {status}", ws_ds.Headers())
     )
 
 
@@ -909,3 +912,354 @@ async def test_inbound_genesys_error_frame_logs_warning_with_code(
         warnings=1,
     )
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_confirmed_close(
+    monkeypatch, *, code: int, reason: str, unredacted: bool = False
+):
+    if unredacted:
+        cfg = dataclasses.replace(settings.settings, log_unredacted_data=True)
+        monkeypatch.setattr(settings, "settings", cfg)
+        monkeypatch.setattr(redaction, "settings", cfg)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_v2(h)
+        await ces.send({"sessionOutput": {"turnCompleted": True}})
+        await h.wait_until(lambda: gws.call._backend._active.confirmed)
+        await ces.connection.close(code, reason)
+        await h.wait_until(_has_log(h, "call_end"))
+        raw = next(
+            e.record for e in h.logs.events if e.log_type == "ces_close_raw"
+        )
+        out = {
+            **h.call_outcome(),
+            "connects": len(h.ces_server.connections),
+            "raw_code": raw.get("code"),
+            "raw_reason": raw.get("reason"),
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["Quota Exhausted", "quota EXHAUSTED"])
+async def test_confirmed_1011_exhausted_any_case_maps_to_sys_error_no_resume(
+    monkeypatch, reason
+):
+    """Confirmed 1011 exhausted (any case) maps to CES_RESOURCE_EXHAUSTED."""
+    out, logs = await _run_confirmed_close(
+        monkeypatch, code=1011, reason=reason
+    )
+    logs.verify_events(["ces_close_raw", "call_end"])
+    se = base.SYS_ERROR_RESOURCE_EXHAUSTED
+    want = dict(
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"SYS_ERROR": se},
+        end_cause="backend_error",
+        end_code="1011",
+        end_sys_error=se,
+        readiness_events=1,
+        readiness_errors=0,
+        connects=1,
+        raw_code=1011,
+        raw_reason="<REDACTED>",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_1007_maps_to_unsupported_payload_no_readiness_error(
+    monkeypatch,
+):
+    """Confirmed 1007 maps to CES_UNSUPPORTED_PAYLOAD with 0 error samples."""
+    out, logs = await _run_confirmed_close(
+        monkeypatch, code=1007, reason="bad audio"
+    )
+    logs.verify_events(["ces_close_raw", "call_end"])
+    se = base.SYS_ERROR_UNSUPPORTED_PAYLOAD
+    want = dict(
+        disc_reason="completed",
+        disc_info=None,
+        disc_vars={"SYS_ERROR": se},
+        end_cause="backend_error",
+        end_code="1007",
+        end_sys_error=se,
+        readiness_events=1,
+        readiness_errors=0,
+        connects=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "reason", "rev", "rerr"),
+    [
+        (1000, "done", 1, 0),
+        (1001, "bye", 1, 0),
+        (1008, "policy", 1, 0),
+        (1011, "boom", 2, 1),
+    ],
+)
+async def test_confirmed_1000_1001_1008_unmatched_1011_fail_fixed_info(
+    monkeypatch, code, reason, rev, rerr
+):
+    """Confirmed 1000/1001/1008 and unmatched 1011 fail with fixed info."""
+    out, logs = await _run_confirmed_close(
+        monkeypatch, code=code, reason=reason
+    )
+    logs.verify_events(["ces_close_raw", "call_end"])
+    want = dict(
+        disc_reason="error",
+        disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        disc_vars=None,
+        end_cause="backend_error",
+        end_code=str(code),
+        end_sys_error=None,
+        readiness_events=rev,
+        readiness_errors=rerr,
+        connects=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unredacted", "raw_present"), [(False, False), (True, True)]
+)
+async def test_ces_close_raw_redacts_reason_by_default_and_logs_raw_under_flag(
+    monkeypatch, unredacted, raw_present
+):
+    """ces_close_raw redacts reason by default and logs raw under flag."""
+    out, logs = await _run_confirmed_close(
+        monkeypatch, code=1011, reason="CLOSE_CANARY", unredacted=unredacted
+    )
+    logs.verify_events(["ces_close_raw"])
+    got = dict(
+        code=out["raw_code"], has_raw="CLOSE_CANARY" in str(out["raw_reason"])
+    )
+    harness.verify_contract_terms(
+        got, expected=dict(code=1011, has_raw=raw_present), logs=logs
+    )
+
+
+async def _run_post_disconnect_frames():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_v2(h)
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        h.genesys.push(b"\x7f" * 160)
+        await h.clock.sleep(0)
+        bin_warns = sum(1 for e in h.logs.events if e.level == "WARNING")
+        h.genesys.push(_frame("update", {}))
+        h.genesys.push(_frame("dtmf", {"digit": "5"}))
+        await h.wait_until(
+            lambda: sum(
+                e.log_type == "genesys_unexpected_message"
+                for e in h.logs.events
+            )
+            == 2
+        )
+        await h.exchange(harness.close_frame(seq=3), until="closed")
+        warns = sum(1 for e in h.logs.events if e.level == "WARNING")
+        closed = len(h.genesys.messages("closed"))
+        return dict(bin_warns=bin_warns, warns=warns, closed=closed), h.logs
+
+
+async def _run_mismatched_session_id():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_v2(h)
+        h.genesys.push(_frame("dtmf", {"digit": "9"}, cid="other-session"))
+        await h.wait_until(_has_log(h, "genesys_unexpected_message"))
+        sent = any("dtmf" in m.get("realtimeInput", {}) for m in ces.received)
+        warns = sum(1 for e in h.logs.events if e.level == "WARNING")
+        out = dict(cid=gws.client_session_id, dtmf_sent=sent, warns=warns)
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_post_disconnect_ignores_text_warns_drops_binary_silently():
+    """Post-disconnect text warns, binary drops silently, close still works."""
+    out, logs = await _run_post_disconnect_frames()
+    logs.verify_events(["genesys_unexpected_message", "genesys_send_closed"])
+    harness.verify_contract_terms(
+        out, expected=dict(bin_warns=0, warns=2, closed=1), logs=logs
+    )
+
+
+@pytest.mark.asyncio
+async def test_inbound_mismatched_session_id_ignored_without_mutating():
+    """Inbound frame with another session id warns without mutating state."""
+    out, logs = await _run_mismatched_session_id()
+    logs.verify_events(["genesys_unexpected_message"])
+    harness.verify_contract_terms(
+        out, expected=dict(cid="g", dtmf_sent=False, warns=1), logs=logs
+    )
+
+
+async def _advance_timed_close(h, delay_s: float):
+    await h.clock.advance(delay_s - 0.1)
+    before_codes = list(h.genesys.closed_codes)
+    await h.clock.advance(0.1)
+    await h.wait_until(lambda: bool(h.genesys.closed_codes))
+    await h.wait_until(_has_log(h, "call_end"))
+    rec = next(e.record for e in h.logs.events if e.log_type == "call_end")
+    return dict(
+        before=before_codes,
+        after=list(h.genesys.closed_codes),
+        cause=rec.get("cause"),
+        code=rec.get("code"),
+        dur=rec.get("duration_ms"),
+    )
+
+
+async def _run_timed_close_after_closed():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h)
+        await h.clock.advance(1.0)
+        h.genesys.push(harness.close_frame())
+        await h.wait_until(_has_log(h, "call_end"))
+        return await _advance_timed_close(h, 5.0), h.logs
+
+
+async def _run_timed_close_after_disconnect():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        _, ces = await _open_v2(h)
+        await h.clock.advance(1.0)
+        await ces.send({"endSession": {}})
+        await asyncio.wait_for(ces.closed.wait(), 2.0)
+        await h.wait_until(_has_log(h, "call_end"))
+        return await _advance_timed_close(h, 5.0), h.logs
+
+
+async def _run_timed_close_probe():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h, conv_id=genesys_ws.PROBE_CONVERSATION_ID)
+        return await _advance_timed_close(h, 10.0), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "cause", "dur"),
+    [
+        (_run_timed_close_after_closed, "caller_close", 1000),
+        (_run_timed_close_after_disconnect, "agent_end", 1000),
+        (_run_timed_close_probe, "probe", 10000),
+    ],
+)
+async def test_timed_1000_close_fires_at_5s_and_10s_outside_call_end_code(
+    runner, cause, dur
+):
+    """Timed 1000 close fires at +5 s (closed/disconnect) and +10 s (probe)."""
+    out, logs = await runner()
+    logs.verify_events(["call_end"])
+    want = dict(before=[], after=[(1000, "")], cause=cause, code=None, dur=dur)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_late_backend_events():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, _ = await _open_v2(h)
+        h.genesys.push(harness.close_frame())
+        await h.wait_until(_has_log(h, "call_end"))
+        sent0 = len(h.genesys.sent)
+        w0 = sum(1 for e in h.logs.events if e.level == "WARNING")
+        e0 = sum(1 for e in h.logs.events if e.level in telemetry.ERR_LEVELS)
+        evs = (
+            base.AudioOut(b"\x7f" * 160),
+            base.BargeIn(),
+            base.EndOfInteraction(output_variables={}, kind="end"),
+        )
+        results = [await gws.call._dispatch_v2(ev) for ev in evs]
+        w1 = sum(1 for e in h.logs.events if e.level == "WARNING")
+        e1 = sum(1 for e in h.logs.events if e.level in telemetry.ERR_LEVELS)
+        out = dict(
+            state=gws.call.state.value,
+            delta_sent=len(h.genesys.sent) - sent0,
+            delta_w=w1 - w0,
+            delta_e=e1 - e0,
+            results=results,
+        )
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_backend_events_after_closed_are_dropped_silently():
+    """Late backend events after CLOSED emit zero frames, warnings, errors."""
+    out, logs = await _run_late_backend_events()
+    want = dict(
+        state="closed",
+        delta_sent=0,
+        delta_w=0,
+        delta_e=0,
+        results=[False, False, False],
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+_LEAK_CANARY = "RAW_SEND_CANARY"
+
+
+def _leak_outcome(h, want_type: str) -> dict[str, bool]:
+    msgs = h.genesys.messages()
+    return dict(
+        sent=bool(h.genesys.messages(want_type)),
+        leaked=_LEAK_CANARY in str(msgs),
+    )
+
+
+async def _run_leak_open_403():
+    async def _fail_403(uri: str, **_kw):
+        del uri
+        raise _http_err(403, _LEAK_CANARY)
+
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2(connect=_fail_403)
+        h.genesys.push(harness.open_frame())
+        await h.wait_until(_has_log(h, "call_end"))
+        return _leak_outcome(h, "disconnect"), h.logs
+
+
+async def _run_leak_confirmed_1011():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_v2(h)
+        await ces.send({"sessionOutput": {"turnCompleted": True}})
+        await h.wait_until(lambda: gws.call._backend._active.confirmed)
+        await ces.connection.close(1011, _LEAK_CANARY)
+        await h.wait_until(_has_log(h, "call_end"))
+        return _leak_outcome(h, "disconnect"), h.logs
+
+
+async def _run_leak_send_audio():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h, connect=_fault_on_send(h, '"audio"'))
+        h.genesys.push(b"\x7f" * 160)
+        await h.wait_until(_has_log(h, "call_end"))
+        return _leak_outcome(h, "disconnect"), h.logs
+
+
+async def _run_leak_send_dtmf():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await _open_v2(h, connect=_fault_on_send(h, '"dtmf"'))
+        h.genesys.push(_frame("dtmf", {"digit": "5"}))
+        await h.wait_until(lambda: bool(h.genesys.messages("data")))
+        return _leak_outcome(h, "data"), h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _run_leak_open_403,
+        _run_leak_confirmed_1011,
+        _run_leak_send_audio,
+        _run_leak_send_dtmf,
+    ],
+)
+async def test_caller_disconnect_info_and_error_report_never_leak_raw_text(
+    runner,
+):
+    """Raw CES exception and close text never leaks into caller frames."""
+    out, logs = await runner()
+    harness.verify_contract_terms(
+        out, expected=dict(sent=True, leaked=False), logs=logs
+    )
