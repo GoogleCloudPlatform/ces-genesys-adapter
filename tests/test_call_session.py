@@ -1093,3 +1093,255 @@ async def test_unexpected_none_from_receive_fails_call_as_backend_error(
         disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
     )
     harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+async def _run_error_then_close_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces = h.ces_server.connections[0]
+        timers_before = h.clock.pending_timers
+        await ces.send({"sessionOutput": {}})
+        await h.wait_until(lambda: h.clock.pending_timers < timers_before)
+        await ces.connection.close(1008, "policy")
+        await h.wait_until(lambda: bool(h.genesys.messages("disconnect")))
+        await h.exchange(harness.close_frame(), until="closed")
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "disconnects": len(h.genesys.messages("disconnect")),
+        }
+        return out, h.logs
+
+
+async def _run_hangup_vs_error_race():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        ces = h.ces_server.connections[0]
+        timers_before = h.clock.pending_timers
+        await ces.send({"sessionOutput": {}})
+        await h.wait_until(lambda: h.clock.pending_timers < timers_before)
+        await asyncio.gather(
+            gws.call.hangup(send_closed=True),
+            gws.call.hangup(send_closed=False),
+            ces.connection.close(1008, "policy"),
+        )
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state,
+            "open_calls": h.open_calls.count,
+            "unregisters": h.open_calls.unregisters,
+            "disconnects": len(h.genesys.messages("disconnect")),
+        }
+        return out, h.logs
+
+
+async def _run_duplicate_start_bounded():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    prep_calls = [0]
+    connect_calls = [0]
+
+    class _CountingCesBackend(ces_websocket.CesWebSocketBackend):
+
+        def prepare(self, start: base.SessionStart) -> None:
+            prep_calls[0] += 1
+            super().prepare(start)
+
+    async def gated_connect(uri: str, **kw):
+        connect_calls[0] += 1
+        entered.set()
+        await release.wait()
+        return await websockets.connect(uri, **kw)
+
+    async def noop_script(index, ces):
+        del index, ces
+        return None
+
+    async with ces_server.FakeCesServer(noop_script) as srv:
+        clk = fake_clock.FakeClock()
+        tracker = detached_tasks.DetachedTaskTracker(clock=clk)
+        bdeps = ces_websocket.CesBackendDeps(
+            connect=gated_connect,
+            auth_client=ces_server.FakeCesAuthClient(),
+            clock=clk,
+        )
+        deps = call_session.CallDeps(
+            backend_factory=lambda le: _CountingCesBackend(
+                le, srv.base_url, deps=bdeps
+            ),
+            detached_tasks=tracker,
+            clock=clk,
+        )
+        sock = genesys_peer.FakeGenesysSocket()
+        gdeps = genesys_ws.GenesysDeps(detached_tasks=tracker, clock=clk)
+        link = genesys_ws.GenesysWS(sock, "s1", deps=gdeps)
+        link.client_session_id = "genesys-1"
+        link._selected_media = dict(_PCMU_MEDIA)
+        session = call_session.CallSession(link, "s1", deps=deps)
+        link.call = session
+        t1 = asyncio.create_task(session.start(_START))
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        dup_opening = await asyncio.wait_for(session.start(_START), timeout=1.0)
+        release.set()
+        ok = await asyncio.wait_for(t1, timeout=1.0)
+        dup_active = await asyncio.wait_for(session.start(_START), timeout=1.0)
+        await session.hangup(send_closed=False)
+        await srv.connections[0].connection.close(1000, "")
+        await asyncio.wait_for(tracker.drain(1.0), timeout=1.0)
+        clk.cancel_pending()
+        return {
+            "ok": ok,
+            "dup_opening": dup_opening,
+            "dup_active": dup_active,
+            "prepare_calls": prep_calls[0],
+            "connect_calls": connect_calls[0],
+            "opened": len(sock.messages("opened")),
+        }
+
+
+async def _run_cancelled_setup_mid_retry(cap: telemetry.LogCapture):
+    prep_calls = [0]
+    connect_calls = [0]
+
+    class _CountingCesBackend(ces_websocket.CesWebSocketBackend):
+
+        def prepare(self, start: base.SessionStart) -> None:
+            prep_calls[0] += 1
+            super().prepare(start)
+
+    async def fail_503(uri: str, **kw):
+        del uri, kw
+        connect_calls[0] += 1
+        raise websockets.exceptions.InvalidStatus(
+            ws_http11.Response(503, "Unavailable", ws_ds.Headers())
+        )
+
+    clk = fake_clock.FakeClock()
+    tracker = detached_tasks.DetachedTaskTracker(clock=clk)
+    bdeps = ces_websocket.CesBackendDeps(
+        connect=fail_503,
+        auth_client=ces_server.FakeCesAuthClient(),
+        clock=clk,
+    )
+    deps = call_session.CallDeps(
+        backend_factory=lambda le: _CountingCesBackend(le, deps=bdeps),
+        detached_tasks=tracker,
+        clock=clk,
+        jitter=lambda _cap: 0.25,
+    )
+    sock = genesys_peer.FakeGenesysSocket()
+    gdeps = genesys_ws.GenesysDeps(detached_tasks=tracker, clock=clk)
+    link = genesys_ws.GenesysWS(sock, "s2", deps=gdeps)
+    link.client_session_id = "genesys-2"
+    link._selected_media = dict(_PCMU_MEDIA)
+    session = call_session.CallSession(link, "s2", deps=deps)
+    link.call = session
+    task = asyncio.create_task(session.start(_START))
+    for _ in range(100):
+        if (
+            any(e.log_type == "backend_open_retry" for e in cap.events)
+            and clk.pending_timers > 0
+        ):
+            break
+        await clk.sleep(0)
+    task.cancel()
+    cancelled = False
+    try:
+        await asyncio.wait_for(task, timeout=1.0)
+    except asyncio.CancelledError:
+        cancelled = True
+    await tracker.drain(1.0)
+    return {
+        "cancelled": cancelled,
+        "prepare_calls": prep_calls[0],
+        "connect_calls": connect_calls[0],
+        "opened": len(sock.messages("opened")),
+        "disconnects": len(sock.messages("disconnect")),
+        "call_ends": sum(1 for e in cap.events if e.log_type == "call_end"),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner,want",
+    [
+        (
+            _run_error_then_close_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="backend_error",
+                end_code="1008",
+                disconnects=1,
+                closed=1,
+            ),
+        ),
+        (
+            _run_hangup_vs_error_race,
+            dict(
+                state=_S.CLOSED,
+                open_calls=0,
+                unregisters=1,
+                end_n=1,
+                end_cause="caller_close",
+                disconnects=0,
+                closed=1,
+            ),
+        ),
+    ],
+)
+async def test_concurrent_end_races_emit_single_call_end_and_single_winner(
+    runner, want
+):
+    """Concurrent backend-error and hangup races yield exact single winners."""
+    out, logs = await runner()
+    logs.verify_events(["call_end"])
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_start_in_opening_or_active_returns_false_bounded(
+    log_capture,
+):
+    """Duplicate start while OPENING or ACTIVE returns False within bound."""
+    actual = await _run_duplicate_start_bounded()
+    want = dict(
+        ok=True,
+        dup_opening=False,
+        dup_active=False,
+        prepare_calls=1,
+        connect_calls=1,
+        opened=1,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_setup_mid_retry_propagates_without_opened_or_call_end(
+    log_capture,
+):
+    """Cancelling setup mid-retry propagates with zero opened or call_end."""
+    actual = await _run_cancelled_setup_mid_retry(log_capture)
+    want = dict(
+        cancelled=True,
+        prepare_calls=1,
+        connect_calls=1,
+        opened=0,
+        disconnects=0,
+        call_ends=0,
+        timers=0,
+    )
+    harness.verify_contract_terms(actual, expected=want, logs=log_capture)
