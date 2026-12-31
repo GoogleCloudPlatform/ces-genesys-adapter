@@ -277,6 +277,11 @@ class AdapterTestHarness:
             lambda: len(self.genesys.messages(until)) > before, step_s=step_s
         )
 
+    async def trigger_goaway(self, connection_index: int = 0) -> None:
+        """Sends a CES `goAway` frame on the indexed server connection."""
+        self._require_entered()
+        await self.ces_server.connections[connection_index].send({"goAway": {}})
+
     async def cancel_connection(self) -> None:
         """Cancels and awaits the active Genesys connection handler task."""
         task = self._tasks[-1]
