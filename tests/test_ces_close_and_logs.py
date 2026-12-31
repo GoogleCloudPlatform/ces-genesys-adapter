@@ -169,8 +169,10 @@ class _LegacyDrop1006Socket:
             ws_frames.Close(1006, "drop"), None
         )
 
-    async def send(self, data: str | bytes) -> None:
-        del data
+    async def send(
+        self, data: str | bytes, *, timeout_s: float | None = None
+    ) -> None:
+        del data, timeout_s
         raise websockets.exceptions.ConnectionClosedError(
             ws_frames.Close(1006, "drop"), None
         )

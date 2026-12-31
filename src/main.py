@@ -42,6 +42,7 @@ from .genesys_ws import GenesysWS
 from .health import health_checker
 from .logging_utils import setup_logger
 from .settings import settings
+from .shutdown import _is_finite_number
 from .shutdown import GRACEFUL_SHUTDOWN_TIMEOUT_S
 from .shutdown import OpenCallRegistry
 from .shutdown import ShutdownBudget
@@ -173,6 +174,13 @@ async def _reject_upgrade(websocket: WebSocket, reason: str) -> None:
     )
 
 
+def _validate_send_timeout(timeout_s: float) -> float:
+    """Validates positive finite `timeout_s`; raises `ValueError`."""
+    if not _is_finite_number(timeout_s) or timeout_s <= 0.0:
+        raise ValueError("timeout_s must be a positive finite number.")
+    return float(timeout_s)
+
+
 class FastApiWebSocketAdapter:
     """
     Adapter wrapper to bridge FastAPI WebSocket instances with standard
@@ -192,7 +200,10 @@ class FastApiWebSocketAdapter:
 
     @property
     def state(self):
-        if self._ws.client_state == WebSocketState.CONNECTED:
+        if (
+            self._ws.client_state == WebSocketState.CONNECTED
+            and not self._is_closing
+        ):
             return State.OPEN
         return State.CLOSED
 
@@ -220,16 +231,8 @@ class FastApiWebSocketAdapter:
             await asyncio.sleep(max(0.01, wait_time))
             now = loop.time()
 
-    async def send(self, data):
-        if (
-            self._ws.client_state != WebSocketState.CONNECTED
-            or self._is_closing
-        ):
-            close_frame = websockets.frames.Close(1001, "Connection closing")
-            raise websockets.exceptions.ConnectionClosedOK(close_frame, None)
-
-        await self._wait_for_token()
-
+    async def _send_frame(self, data: str | bytes | bytearray) -> None:
+        """Writes one text or binary frame; maps disconnects to ClosedOK."""
         try:
             if isinstance(data, str):
                 await self._ws.send_text(data)
@@ -240,6 +243,35 @@ class FastApiWebSocketAdapter:
             raise websockets.exceptions.ConnectionClosedOK(
                 close_frame, None
             ) from exc
+
+    async def _send_unbounded(self, data: str | bytes | bytearray) -> None:
+        """Checks open state, waits for token, and sends one WebSocket frame."""
+        if (
+            self._ws.client_state != WebSocketState.CONNECTED
+            or self._is_closing
+        ):
+            close_frame = websockets.frames.Close(1001, "Connection closing")
+            raise websockets.exceptions.ConnectionClosedOK(close_frame, None)
+        await self._wait_for_token()
+        await self._send_frame(data)
+
+    async def send(
+        self,
+        data: str | bytes | bytearray,
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        """Sends text or binary frame, optionally bounded by `timeout_s`."""
+        if timeout_s is None:
+            await self._send_unbounded(data)
+            return
+        bounded_s = _validate_send_timeout(timeout_s)
+        try:
+            async with asyncio.timeout(bounded_s):
+                await self._send_unbounded(data)
+        except TimeoutError:
+            self._is_closing = True
+            raise
 
     async def close(self, code=1000, reason=""):
         self._is_closing = True

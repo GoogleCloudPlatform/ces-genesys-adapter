@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 PROBE_CONVERSATION_ID = "00000000-0000-0000-0000-000000000000"
 TIMED_CLOSE_NORMAL_S = 5.0
 TIMED_CLOSE_PROBE_S = 10.0
+CONTROL_SEND_TIMEOUT_S = call_session.SHUTDOWN_DISCONNECT_SEND_TIMEOUT_S
 _EXPECTED_CLOSE_CODES = (1000, 1001, 1005)
 _ABNORMAL_CLOSE_CODE = 1006
 _MAX_ERROR_KEYS = 64
@@ -1033,15 +1034,18 @@ class GenesysWS:
             and self.websocket.state != protocol.State.CLOSED
         )
 
-    async def send_message(self, message: dict[str, Any]) -> None:
-        """Sends a JSON message to Genesys with the next sequence number.
+    async def send_message(self, message: dict[str, Any]) -> bool:
+        """Sends a JSON control message with the 0.5 s send bound.
 
         Args:
           message: The message; `seq` is added.
 
+        Returns:
+          True if the frame was written to an open socket, False otherwise.
+
         Raises:
           Exception: Unexpected send errors are logged and re-raised.
-            Connection drops are logged and swallowed.
+            Connection drops and send timeouts are logged and swallowed.
         """
         if not self.websocket or self.websocket.state != protocol.State.OPEN:
             logger.debug(
@@ -1050,7 +1054,7 @@ class GenesysWS:
                     "genesys_send_error", {"payload": redaction.redact(message)}
                 ),
             )
-            return
+            return False
         try:
             message["seq"] = self.get_next_server_sequence_number()
             logger.debug(
@@ -1059,18 +1063,23 @@ class GenesysWS:
                     "genesys_send", {"payload": redaction.redact(message)}
                 ),
             )
-            await self.websocket.send(json.dumps(message))
+            await self.websocket.send(
+                json.dumps(message), timeout_s=CONTROL_SEND_TIMEOUT_S
+            )
+            return True
         except (
             RuntimeError,
+            TimeoutError,
             websockets.exceptions.ConnectionClosed,
             starlette_websockets.WebSocketDisconnect,
         ) as err:
             logger.warning(
-                "Connection dropped during send to Genesys (client"
-                " disconnected abruptly): %s",
-                err,
-                extra=self._log_extra("genesys_send_dropped"),
+                "Connection dropped or stalled during send to Genesys",
+                extra=self._log_extra(
+                    "genesys_send_dropped", {"exc_type": type(err).__name__}
+                ),
             )
+            return False
         except Exception:
             logger.error(
                 "Error sending message to Genesys",

@@ -684,10 +684,10 @@ async def _run_duration_limit(monkeypatch):
     async with harness.AdapterTestHarness.ces_default() as h:
         orig_send = h.genesys.send
 
-        async def gated_send(data):
+        async def gated_send(data, *, timeout_s=None):
             if isinstance(data, bytes):
                 await allow_audio.wait()
-            await orig_send(data)
+            await orig_send(data, timeout_s=timeout_s)
             if h.genesys.audio_bytes() >= 4800:
                 audio_done.set()
 

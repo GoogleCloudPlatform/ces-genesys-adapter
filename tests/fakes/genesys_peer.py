@@ -73,6 +73,7 @@ class FakeGenesysSocket:
     def __init__(self):
         self.state = protocol.State.OPEN
         self.sent: list[str | bytes] = []
+        self.send_timeouts: list[tuple[str | None, float | None]] = []
         self.closed_codes: list[tuple[int, str]] = []
         self.violations: list[str] = []
         self._inbound: asyncio.Queue[str | bytes | BaseException | None] = (
@@ -97,8 +98,11 @@ class FakeGenesysSocket:
         self._recv_count += 1
         return message
 
-    async def send(self, data: str | bytes) -> None:
+    async def send(
+        self, data: str | bytes, *, timeout_s: float | None = None
+    ) -> None:
         t = self._validate_text(data)
+        self.send_timeouts.append((t or "audio", timeout_s))
         f = self._pop(lambda x: x.kind == "drop_during_open" and t == "opened")
         if f:
             if f.mode == "after_effect":

@@ -515,7 +515,9 @@ class AdapterTestHarness:
         orig_send = self.genesys.send
         paused_once = False
 
-        async def hooked_send(data: str | bytes) -> None:
+        async def hooked_send(
+            data: str | bytes, *, timeout_s: float | None = None
+        ) -> None:
             nonlocal paused_once
             frame_type = (
                 "audio"
@@ -532,7 +534,7 @@ class AdapterTestHarness:
                 paused_once = True
                 self.genesys_send_paused.set()
                 await self._release_genesys_send.wait()
-            await orig_send(data)
+            await orig_send(data, timeout_s=timeout_s)
 
         self.genesys.send = hooked_send
 

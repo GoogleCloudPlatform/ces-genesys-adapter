@@ -17,15 +17,19 @@
 import asyncio
 import base64
 import dataclasses
+import math
 import signal
+import time
 from typing import Any
 import unittest
 from unittest import mock
 
 from fastapi import FastAPI
+from fastapi.websockets import WebSocketState
 import pytest
 import uvicorn
 import websockets
+from websockets import protocol as ws_protocol
 
 from src import auth
 from src import detached_tasks
@@ -684,6 +688,82 @@ async def test_rotated_api_key_rechecked_per_connection_rejects_prior_key(
     )
     verify_contract_terms(result, expected=want, logs=cap)
     _verify_secrets_absent(cap, secrets)
+
+
+def _stalled_ws() -> starlette_ws.FakeStarletteWebSocket:
+    return starlette_ws.FakeStarletteWebSocket(
+        starlette_ws.StarletteWSConfig(
+            client_state=WebSocketState.CONNECTED, stall_all=True
+        )
+    )
+
+
+async def _run_stalled_adapter_send(payload: str | bytes) -> dict[str, Any]:
+    adapter = main.FastApiWebSocketAdapter(_stalled_ws())
+    started = time.monotonic()
+    timed_out, closed_on_retry = False, False
+    try:
+        await asyncio.wait_for(
+            adapter.send(payload, timeout_s=0.05), timeout=1.0
+        )
+    except TimeoutError:
+        timed_out = True
+    elapsed_s = time.monotonic() - started
+    try:
+        await asyncio.wait_for(adapter.send(payload), timeout=1.0)
+    except websockets.exceptions.ConnectionClosedOK:
+        closed_on_retry = True
+    return dict(
+        timed_out=timed_out,
+        bounded=elapsed_s < 0.5,
+        state_closed=adapter.state == ws_protocol.State.CLOSED,
+        closed_on_retry=closed_on_retry,
+    )
+
+
+async def _run_invalid_send_timeout(bad_timeout: Any) -> dict[str, Any]:
+    ws = _stalled_ws()
+    adapter = main.FastApiWebSocketAdapter(ws)
+    raised = False
+    try:
+        await asyncio.wait_for(
+            adapter.send("hi", timeout_s=bad_timeout), timeout=1.0
+        )
+    except ValueError:
+        raised = True
+    return dict(
+        raised=raised,
+        send_calls=ws.send_calls,
+        state_open=adapter.state == ws_protocol.State.OPEN,
+    )
+
+
+@pytest.mark.parametrize("payload", ["hello", b"\xff" * 160])
+@pytest.mark.asyncio
+async def test_adapter_send_timeout_bounds_stalled_send_and_marks_closing(
+    payload,
+):
+    """Stalled send raises TimeoutError within bound and marks CLOSED."""
+    result = await _run_stalled_adapter_send(payload)
+    want = dict(
+        timed_out=True,
+        bounded=True,
+        state_closed=True,
+        closed_on_retry=True,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [0, 0.0, -0.5, math.nan, math.inf, -math.inf, True, False]
+)
+@pytest.mark.asyncio
+async def test_adapter_send_rejects_invalid_timeout_values(bad_timeout):
+    """Non-positive, non-finite, or bool timeout_s raises ValueError."""
+    result = await _run_invalid_send_timeout(bad_timeout)
+    verify_contract_terms(
+        result, expected=dict(raised=True, send_calls=0, state_open=True)
+    )
 
 
 if __name__ == "__main__":
