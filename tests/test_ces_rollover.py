@@ -2145,3 +2145,369 @@ async def test_pending_close_after_5s_deadline_exhausts_with_attempts_left():
         "records": [("INFO", "exhausted", "1011", "goaway", 1, None)],
     }
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_teardown_while_unconfirmed(*, teardown: str):
+    async with _goaway_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        pending,
+    ):
+        await be.send_audio(b"\x01" * 160)
+        await _drive_rollover(be, h.clock, pending)
+        td = asyncio.create_task(
+            be.finish() if teardown == "finish" else be.abort()
+        )
+        await _advance_until_done(td, h.clock, 5.0)
+        await h.wait_until(lambda: h.ces_server.open_socket_count == 0)
+        eof = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "eof": eof,
+            "kept": be._kept_input.buffered_bytes,
+            "open_sockets": h.ces_server.open_socket_count,
+            "slots_none": be._active is None and be._pending is None,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["finish", "abort"])
+async def test_finish_or_abort_while_unconfirmed_logs_cancelled_clears_kept(
+    teardown,
+):
+    """finish()/abort() while replacement unconfirmed logs cancelled + EOF."""
+    out, logs = await asyncio.wait_for(
+        _run_teardown_while_unconfirmed(teardown=teardown), 5.0
+    )
+    want = {
+        "eof": None,
+        "kept": 0,
+        "open_sockets": 0,
+        "slots_none": True,
+        "records": [("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _retired_old_step(
+    idx: int, ces: ces_server.FakeCesConnection, late_gate: asyncio.Event
+):
+    await ces.wait_for(lambda m: "config" in m)
+    await ces.send_audio(160)
+    if idx == 0:
+        await late_gate.wait()
+        with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+            await ces.send({"sessionOutput": {"text": "LATE_OLD"}})
+    await ces.closed.wait()
+
+
+async def _run_retired_old_socket_drops_late_frames():
+    late_gate = asyncio.Event()
+    async with _goaway_session(
+        lambda idx, ces: _retired_old_step(idx, ces, late_gate)
+    ) as (h, be, pending):
+        await _drive_rollover(be, h.clock, pending)
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        late_gate.set()
+        await asyncio.wait_for(
+            h.ces_server.connections[0].closed.wait(),
+            ces_websocket.CLOSE_TIMEOUT_S,
+        )
+        return {
+            "ev": type(ev).__name__,
+            "open_sockets": h.ces_server.open_socket_count,
+            "qsize": be._receive_queue.qsize(),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_retired_old_socket_frames_never_enter_queue_after_confirm():
+    """Retired old socket closes within CLOSE_TIMEOUT_S and queues no frame."""
+    out, logs = await asyncio.wait_for(
+        _run_retired_old_socket_drops_late_frames(), 5.0
+    )
+    want = {"ev": "AudioOut", "open_sockets": 1, "qsize": 0}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _cancel_mid_replay(h, be) -> None:
+    await be.send_audio(b"\x01" * 2400)
+    task = asyncio.create_task(be.rollover())
+    await h.wait_until(lambda: be._rollover.replaying)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2.0)
+
+
+async def _run_cancel_rollover_mid_attempt(*, kill_old: bool):
+    async with _goaway_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        _,
+    ):
+        if kill_old:
+            await _close_ces(h.ces_server.connections[0], code=1006, reason="")
+            await h.wait_until(lambda: be._active is None)
+        await _cancel_mid_replay(h, be)
+        await asyncio.wait_for(h.ces_server.connections[1].closed.wait(), 2.0)
+        return {
+            "pending_none": be._pending is None,
+            "active_open": be._active is not None,
+            "old_open": not h.ces_server.connections[0].closed.is_set(),
+            "repl_closed": h.ces_server.connections[1].closed.is_set(),
+            "kept": be._kept_input.buffered_bytes,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_cancelled_mid_attempt_aborts_repl_and_clears_kept():
+    """Cancelling rollover mid-attempt aborts replacement and keeps old open."""
+    out, logs = await asyncio.wait_for(
+        _run_cancel_rollover_mid_attempt(kill_old=False), 5.0
+    )
+    want = {
+        "pending_none": True,
+        "active_open": True,
+        "old_open": True,
+        "repl_closed": True,
+        "kept": 0,
+        "records": [("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_rollover_cancelled_with_dead_old_socket_aborts_replacement():
+    """Cancelling rollover with dead old socket aborts replacement."""
+    out, logs = await asyncio.wait_for(
+        _run_cancel_rollover_mid_attempt(kill_old=True), 5.0
+    )
+    want = {
+        "pending_none": True,
+        "active_open": False,
+        "old_open": False,
+        "repl_closed": True,
+        "kept": 0,
+        "records": [("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _setup_three_slot_state(be):
+    gate = asyncio.Event()
+    retiring = ces_server.FakeCesTransport(on_close=gate.wait)
+    rslot = ces_websocket._SocketSlot(
+        socket=retiring, role=ces_websocket._SocketRole.FIRST, confirmed=True
+    )
+    be._schedule_slot_retirement(rslot, abort_socket=False)
+    pending = ces_server.FakeCesTransport()
+    pslot = ces_websocket._SocketSlot(
+        socket=pending, role=ces_websocket._SocketRole.REPLACEMENT
+    )
+    be._pending = pslot
+    be._start_slot(pslot)
+    be._kept_input.append_audio(b"\x03" * 160)
+    return pending, retiring
+
+
+async def _abort_on_cancel_worker(
+    be, started: asyncio.Event, aborted_ok: list[bool]
+) -> None:
+    try:
+        started.set()
+        await asyncio.Event().wait()
+    finally:
+        await be.abort()
+        aborted_ok[0] = True
+
+
+async def _cancel_worker_calling_abort(be) -> bool:
+    started, aborted_ok = asyncio.Event(), [False]
+    task = asyncio.create_task(_abort_on_cancel_worker(be, started, aborted_ok))
+    await asyncio.wait_for(started.wait(), 2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2.0)
+    return aborted_ok[0]
+
+
+async def _run_abort_inside_cancelling_task():
+    active = ces_server.FakeCesTransport()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        be = await _open_direct_confirmed(h, active)
+        pending, retiring = _setup_three_slot_state(be)
+        aborted_ok = await _cancel_worker_calling_abort(be)
+        eof = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "aborted_ok": aborted_ok,
+            "aborted": (
+                active.transport.aborted,
+                pending.transport.aborted,
+                retiring.transport.aborted,
+            ),
+            "kept": be._kept_input.buffered_bytes,
+            "timers": h.clock.pending_timers,
+            "eof": eof,
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_abort_from_cancelling_task_aborts_all_and_queues_sentinel():
+    """abort() in cancelling task never raises, aborts all sockets + EOF."""
+    out, logs = await asyncio.wait_for(_run_abort_inside_cancelling_task(), 5.0)
+    want = {
+        "aborted_ok": True,
+        "aborted": (True, True, True),
+        "kept": 0,
+        "timers": 0,
+        "eof": None,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _failing_recv_transport(fail_ev: asyncio.Event):
+    async def on_recv():
+        await fail_ev.wait()
+        raise RuntimeError("boom")
+
+    return ces_server.FakeCesTransport(on_recv=on_recv)
+
+
+async def _run_reader_error_during_in_call_rollover():
+    fail_ev = asyncio.Event()
+    repl = _failing_recv_transport(fail_ev)
+    async with _goaway_session(
+        _confirm_script(repl_frame=None), connect=_repl_dialer(repl)
+    ) as (h, be, _):
+        await be.send_audio(b"\x01" * 2400)
+        task = asyncio.create_task(be.rollover())
+        await h.wait_until(lambda: be._rollover.replaying)
+        fail_ev.set()
+        await _advance_until_done(task, h.clock, 0.05)
+        err = task.exception()
+        return {
+            "exc": type(err).__name__ if err else None,
+            "retryable": getattr(err, "retryable", None),
+            "aborted": repl.transport.aborted,
+            "pending_none": be._pending is None,
+            "queued": _drain_queued_errors(be),
+            "kept": be._kept_input.buffered_bytes,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_reader_unexpected_error_aborts_and_avoids_duplicate_fatal():
+    """Reader error during rollover aborts slot and fails without dup FATAL."""
+    out, logs = await asyncio.wait_for(
+        _run_reader_error_during_in_call_rollover(), 5.0
+    )
+    want = {
+        "exc": "BackendOpenError",
+        "retryable": False,
+        "aborted": True,
+        "pending_none": True,
+        "queued": [],
+        "kept": 0,
+        "records": [("INFO", "failed", "1006", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+class _SlowCloseSocket:
+    """Leaf socket wrapper whose close() waits until cancelled."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def close(self) -> None:
+        await asyncio.Event().wait()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _slow_first_close_dialer():
+    count = [0]
+
+    async def dial(uri: str, **kw: Any):
+        count[0] += 1
+        ws = await websockets.connect(uri, **kw)
+        return _SlowCloseSocket(ws) if count[0] == 1 else ws
+
+    return dial, count
+
+
+async def _run_finish_during_retiring_slots():
+    dial, count = _slow_first_close_dialer()
+    async with _goaway_session(_chained_goaway_script(), connect=dial) as (
+        h,
+        be,
+        pending,
+    ):
+        await _drive_rollover(be, h.clock, pending)
+        await asyncio.wait_for(be.receive(), 2.0)
+        task = asyncio.create_task(be.rollover())
+        td = asyncio.create_task(be.finish())
+        await _advance_until_done(td, h.clock, 0.05)
+        await _advance_until_done(task, h.clock, 0.05)
+        return {
+            "exc": type(task.exception()).__name__,
+            "dials": count[0],
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_finish_during_retiring_slots_skips_third_dial():
+    """finish() while aborting retiring slots stops before opening a dial."""
+    out, logs = await asyncio.wait_for(_run_finish_during_retiring_slots(), 5.0)
+    want = {
+        "exc": "BackendOpenError",
+        "dials": 2,
+        "records": [
+            ("INFO", "confirmed", "OK", "goaway", 1, None),
+            ("INFO", "cancelled", "CANCELLED", "goaway", 1, None),
+        ],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_finish_during_backoff_sleep():
+    dial, count = _closing_dialer(close_on={2})
+    script = _rollover_script(close_idx={1}, code=1006, reason="")
+    async with _goaway_session(script, connect=dial) as (h, be, pending):
+        task = asyncio.create_task(be.rollover())
+        await h.wait_until(
+            lambda: count[0] >= 2 and bool(pending) and h.clock.pending_timers
+        )
+        td = asyncio.create_task(be.finish())
+        await _advance_until_done(td, h.clock, 0.05)
+        await _advance_until_done(task, h.clock, 0.05)
+        return {
+            "exc": type(task.exception()).__name__,
+            "dials": count[0],
+            "records": _rollover_logs(h.logs),
+            "err_logs": [
+                e.log_type
+                for e in h.logs.events
+                if e.log_type == "ces_rollover_error"
+            ],
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_finish_during_backoff_sleep_exits_without_rollover_error():
+    """finish() during backoff sleep raises open error without rollover err."""
+    out, logs = await asyncio.wait_for(_run_finish_during_backoff_sleep(), 5.0)
+    want = {
+        "exc": "BackendOpenError",
+        "dials": 2,
+        "records": [
+            ("WARNING", "retrying", "1006", "goaway", 1, None),
+            ("INFO", "cancelled", "CANCELLED", "goaway", 1, None),
+        ],
+        "err_logs": [],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
