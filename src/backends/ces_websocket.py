@@ -726,6 +726,9 @@ class CesWebSocketBackend:
         self._clock = resolved.clock
         self._jitter = resolved.jitter
         self._websocket: Any = None
+        # Every reader task, so abort() reaches one whose slot a close
+        # handler has already detached.
+        self._reader_tasks: set[asyncio.Task[None]] = set()
         self._init_session_state()
 
     def _init_session_state(self) -> None:
@@ -1213,6 +1216,8 @@ class CesWebSocketBackend:
     def _start_slot(self, slot: _SocketSlot) -> None:
         """Starts background reader and 2.0 s quiet-confirmation tasks."""
         slot.reader_task = asyncio.create_task(self._reader_loop(slot))
+        self._reader_tasks.add(slot.reader_task)
+        slot.reader_task.add_done_callback(self._reader_tasks.discard)
         slot.quiet_task = asyncio.create_task(self._quiet_confirm_timer(slot))
 
     async def _quiet_confirm_timer(self, slot: _SocketSlot) -> None:
@@ -1461,6 +1466,9 @@ class CesWebSocketBackend:
         )
         if event.outcome is base.Outcome.RESTART_WARN:
             self._flags.abrupt_resumes_used += 1
+            self._begin_rollover_window("abrupt")
+        else:
+            self._clear_kept_input()
         await self._receive_queue.put(event)
 
     async def _on_reader_unexpected_error(self, slot: _SocketSlot) -> None:
@@ -1472,10 +1480,12 @@ class CesWebSocketBackend:
             exc_info=True,
             extra=self._log_extra("ces_listener_error", None),
         )
-        self._detach_errored_slot(slot)
+        was_pending = self._detach_errored_slot(slot)
         if slot.retired or self._flags.closing:
             return
-        await self._emit_reader_fatal(slot)
+        if was_pending and self._flags.in_rollover_call:
+            return
+        await self._emit_reader_fatal(slot, was_pending=was_pending)
 
     def _detach_errored_slot(self, slot: _SocketSlot) -> bool:
         """Marks `slot` fatally closed and removes it from active/pending."""
@@ -1487,8 +1497,15 @@ class CesWebSocketBackend:
             self._active = None
         return False
 
-    async def _emit_reader_fatal(self, slot: _SocketSlot) -> None:
-        """Pushes fixed caller-safe FATAL error onto the receive queue."""
+    async def _emit_reader_fatal(
+        self, slot: _SocketSlot, *, was_pending: bool
+    ) -> None:
+        """Clears kept state and pushes fixed caller-safe FATAL error."""
+        self._clear_kept_input()
+        if was_pending and self._rollover.active:
+            self._end_rollover_with_failure(
+                "failed", _failure_from_close(_ABNORMAL_CLOSE_CODE, "")
+            )
         caller_info = (
             base.INFO_SETUP_FAILED
             if slot.role is _SocketRole.FIRST and not slot.confirmed
@@ -2019,7 +2036,7 @@ class CesWebSocketBackend:
         tasks = [task for task, _ in retire_items]
         for slot in slots + [s for _, s in retire_items]:
             tasks.extend(self._abort_one_slot_sync(slot))
-        return tasks
+        return tasks + list(self._reader_tasks)
 
     @staticmethod
     def _abort_one_slot_sync(slot: _SocketSlot) -> list[asyncio.Task[Any]]:

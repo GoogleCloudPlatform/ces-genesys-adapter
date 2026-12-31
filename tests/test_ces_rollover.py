@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 import websockets
+from websockets import frames as ws_frames
 
 from src.backends import base
 from src.backends import ces_websocket
@@ -1089,21 +1090,47 @@ async def test_finish_or_abort_racing_gated_dial_logs_cancelled_no_socket(
     harness.verify_contract_terms(out, expected=want, logs=logs)
 
 
-@contextlib.asynccontextmanager
-async def _goaway_session(script, *, connect=None):
+async def _build_open_backend(h, *, connect, auth):
     pending: list[float] = []
+    deps = ces_websocket.CesBackendDeps(
+        connect=connect or websockets.connect,
+        auth_client=auth or ces_server.FakeCesAuthClient(),
+        clock=h.clock,
+        jitter=_make_jitter_recorder(pending),
+    )
+    be = ces_websocket.CesWebSocketBackend(
+        lambda t, d=None: {"log_type": t, **(d or {})},
+        h.ces_server.base_url,
+        deps=deps,
+    )
+    be.prepare(_ROLLOVER_START)
+    await be.open(deadline=h.clock.now() + 3.0)
+    await asyncio.wait_for(be.receive(), 2.0)
+    return be, pending
+
+
+@contextlib.asynccontextmanager
+async def _open_session(script, *, connect=None, auth=None):
     cfg = harness.HarnessConfig(script=script)
     async with contextlib.AsyncExitStack() as stack:
         h = await stack.enter_async_context(
             harness.AdapterTestHarness.ces_default(cfg)
         )
         await stack.enter_async_context(h.ces_server)
-        be, _ = await _start_and_goaway(
-            h,
-            connect=connect or websockets.connect,
-            jitter=_make_jitter_recorder(pending),
-        )
+        be, pending = await _build_open_backend(h, connect=connect, auth=auth)
         stack.push_async_callback(be.abort)
+        yield h, be, pending
+
+
+@contextlib.asynccontextmanager
+async def _goaway_session(script, *, connect=None, auth=None):
+    async with _open_session(script, connect=connect, auth=auth) as (
+        h,
+        be,
+        pending,
+    ):
+        await h.trigger_goaway(0)
+        await asyncio.wait_for(be.receive(), 2.0)
         yield h, be, pending
 
 
@@ -1335,5 +1362,422 @@ async def test_close_info_timeout_retires_slot_and_clears_kept_input():
         "aborted": True,
         "kept": 0,
         "extra_sends": 0,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+_CLOSED_CANARY = "SECRET-CLOSE-REASON-065"
+
+
+async def _open_direct_confirmed(h, sock):
+    async def dial(*_args: Any, **_kw: Any):
+        return sock
+
+    deps = ces_websocket.CesBackendDeps(
+        connect=dial, auth_client=ces_server.FakeCesAuthClient(), clock=h.clock
+    )
+    be = ces_websocket.CesWebSocketBackend(
+        lambda t, d=None: {"log_type": t, **(d or {})},
+        "wss://ces.googleapis.com/ws/BidiRunSession/locations/",
+        deps=deps,
+    )
+    be.prepare(_ROLLOVER_START)
+    await be.open(deadline=h.clock.now() + 3.0)
+    await h.clock.advance(2.0)
+    return be
+
+
+async def _run_abrupt_resume(case: tuple[int, str, dict[str, Any]]):
+    code, reason, repl_frame = case
+    script = _confirm_script(repl_frame=repl_frame)
+    async with _open_session(script) as (h, be, pending):
+        await _close_ces(h.ces_server.connections[0], code=code, reason=reason)
+        ev1 = await asyncio.wait_for(be.receive(), 2.0)
+        await _drive_rollover(be, h.clock, pending)
+        await asyncio.wait_for(be.receive(), 2.0)
+        await _close_ces(h.ces_server.connections[1], code=1006, reason="")
+        ev2 = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "ev1": ev1.outcome,
+            "ev2": ev2.outcome,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,want_ev2",
+    [
+        (
+            (1006, "", {"sessionOutput": {"turnCompleted": True}}),
+            base.Outcome.FATAL,
+        ),
+        (
+            (1011, "UNAVAILABLE", {"sessionOutput": {"turnCompleted": True}}),
+            base.Outcome.FATAL,
+        ),
+        (
+            (1006, "", {"sessionOutput": {"audio": "f38="}}),
+            base.Outcome.RESTART_WARN,
+        ),
+        ((1006, "", {"interruptionSignal": {}}), base.Outcome.RESTART_WARN),
+    ],
+)
+async def test_abrupt_loss_resumes_once_and_agent_output_resets_counter(
+    case, want_ev2
+):
+    """Abrupt loss resumes once; immediate second fails; output resets."""
+    out, logs = await asyncio.wait_for(_run_abrupt_resume(case), 5.0)
+    want = {
+        "ev1": base.Outcome.RESTART_WARN,
+        "ev2": want_ev2,
+        "records": [("INFO", "confirmed", "OK", "abrupt", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_quiet_after_abrupt():
+    async with _open_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        pending,
+    ):
+        await _close_ces(h.ces_server.connections[0], code=1006, reason="")
+        ev1 = await asyncio.wait_for(be.receive(), 2.0)
+        await _drive_rollover(be, h.clock, pending)
+        await h.clock.advance(2.0)
+        await _close_ces(h.ces_server.connections[1], code=1006, reason="")
+        ev2 = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "ev1": ev1.outcome,
+            "ev2": ev2.outcome,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_quiet_confirm_after_abrupt_resume_does_not_reset_budget():
+    """Quiet confirmation after abrupt resume does not reset resume budget."""
+    out, logs = await asyncio.wait_for(_run_quiet_after_abrupt(), 5.0)
+    want = {
+        "ev1": base.Outcome.RESTART_WARN,
+        "ev2": base.Outcome.FATAL,
+        "records": [("INFO", "confirmed", "OK", "abrupt", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _abrupt_mid_drain_step(
+    idx: int, ces: ces_server.FakeCesConnection, confirmed: asyncio.Event
+):
+    await ces.wait_for(lambda m: "config" in m)
+    if idx == 1:
+        await ces.wait_for(lambda m: "realtimeInput" in m)
+        await ces.send_audio(160)
+        await confirmed.wait()
+        await _close_ces(ces, code=1006, reason="")
+        return
+    if idx > 1:
+        await ces.wait_for(lambda m: len(ces.received) >= 3)
+    await ces.send_audio(160)
+    await ces.closed.wait()
+
+
+async def _run_abrupt_mid_drain():
+    confirmed = asyncio.Event()
+    async with _goaway_session(
+        lambda idx, ces: _abrupt_mid_drain_step(idx, ces, confirmed)
+    ) as (h, be, pending):
+        await be.send_audio(b"\x11" * 800 + b"\x22" * 800 + b"\x33" * 800)
+        t1 = asyncio.create_task(be.rollover())
+        await asyncio.wait_for(be.receive(), 2.0)
+        confirmed.set()
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        await _advance_until_done(t1, h.clock, 0.05)
+        await _drive_rollover(be, h.clock, pending)
+        await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "ev": ev.outcome,
+            "c2_audio": b"".join(
+                d
+                for _, d in _input_items(
+                    h.ces_server.connections[2].received[1:]
+                )
+            ),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_abrupt_close_mid_drain_retains_only_unsent_tail_for_resume():
+    """Abrupt 1006 mid-drain retains only unsent tail for single resume."""
+    out, logs = await asyncio.wait_for(_run_abrupt_mid_drain(), 5.0)
+    want = {
+        "ev": base.Outcome.RESTART_WARN,
+        "c2_audio": b"\x22" * 800 + b"\x33" * 800,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _just_closed_transport(*, canary: str):
+    close_ev = asyncio.Event()
+    err = websockets.exceptions.ConnectionClosedError(
+        ws_frames.Close(1006, canary), None
+    )
+
+    async def on_send(msg: str | bytes):
+        if isinstance(msg, str) and ('"audio"' in msg or '"dtmf"' in msg):
+            close_ev.set()
+            raise err
+
+    async def on_recv():
+        await close_ev.wait()
+        raise err
+
+    return ces_server.FakeCesTransport(on_send=on_send, on_recv=on_recv)
+
+
+def _send_closed_logs(logs: telemetry.LogCapture) -> list[tuple[str, Any]]:
+    types = ("ces_send_audio_closed", "ces_send_dtmf_closed")
+    return [
+        (e.log_type, e.record.get("code"))
+        for e in logs.events
+        if e.log_type in types
+    ]
+
+
+def _dial_fake_on(hit: int, fake):
+    conns = [0]
+
+    async def dial(uri: str, **kw: Any):
+        conns[0] += 1
+        return fake if conns[0] == hit else await websockets.connect(uri, **kw)
+
+    return dial
+
+
+async def _run_send_on_closed_unconfirmed(*, canary: str):
+    dial = _dial_fake_on(2, _just_closed_transport(canary=canary))
+    async with _goaway_session(
+        _confirm_script(repl_frame=None), connect=dial
+    ) as (h, be, pending):
+        await _drive_rollover(be, h.clock, pending)
+        await be.send_audio(b"\x06" * 160)
+        await be.send_dtmf("3")
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        await _drive_rollover(be, h.clock, pending)
+        c1 = h.ces_server.connections[1]
+        await c1.wait_for(lambda m: "dtmf" in m.get("realtimeInput", {}))
+        return {
+            "ev": ev.outcome,
+            "logs": _send_closed_logs(h.logs),
+            "replayed": _input_items(c1.received[1:]),
+        }, h.logs
+
+
+async def _run_send_on_closed_confirmed(*, canary: str):
+    sock = _just_closed_transport(canary=canary)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        be = await _open_direct_confirmed(h, sock)
+        await be.send_audio(b"\x06" * 160)
+        await be.send_dtmf("3")
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        await be.abort()
+        return {
+            "ev": ev.outcome,
+            "logs": _send_closed_logs(h.logs),
+            "replayed": [],
+        }, h.logs
+
+
+async def _run_send_on_closed(*, confirmed: bool):
+    if confirmed:
+        return await _run_send_on_closed_confirmed(canary=_CLOSED_CANARY)
+    return await _run_send_on_closed_unconfirmed(canary=_CLOSED_CANARY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "confirmed,want_ev,want_replayed",
+    [
+        (
+            False,
+            base.Outcome.RESTART,
+            [("audio", b"\x06" * 160), ("dtmf", "3")],
+        ),
+        (True, base.Outcome.RESTART_WARN, []),
+    ],
+)
+async def test_send_on_just_closed_socket_recovers_or_retries(
+    confirmed, want_ev, want_replayed
+):
+    """Closed send logs code only; unconfirmed retries, confirmed resumes."""
+    out, logs = await asyncio.wait_for(
+        _run_send_on_closed(confirmed=confirmed), 5.0
+    )
+    want = {
+        "ev": want_ev,
+        "logs": [
+            ("ces_send_audio_closed", 1006),
+            ("ces_send_dtmf_closed", 1006),
+        ],
+        "replayed": want_replayed,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+    harness.verify_log_absent(logs, text=_CLOSED_CANARY)
+
+
+async def _run_old_close_suppressed():
+    frame = {"sessionOutput": {"audio": "f38="}}
+    async with _goaway_session(_confirm_script(repl_frame=frame)) as (
+        h,
+        be,
+        pending,
+    ):
+        await _close_ces(h.ces_server.connections[0], code=1006, reason="")
+        await h.wait_until(lambda: be._active is None)
+        q_before = be._receive_queue.qsize()
+        await _drive_rollover(be, h.clock, pending)
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        raw_codes = [
+            e.record.get("code")
+            for e in h.logs.events
+            if e.log_type == "ces_close_raw"
+        ]
+        return {
+            "q_before": q_before,
+            "ev_type": type(ev).__name__,
+            "raw_codes": raw_codes,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_old_socket_close_during_rollover_suppressed_logs_raw():
+    """Old socket close during rollover logs raw close without error event."""
+    out, logs = await asyncio.wait_for(_run_old_close_suppressed(), 5.0)
+    want = {
+        "q_before": 0,
+        "ev_type": "AudioOut",
+        "raw_codes": [1006],
+        "records": [("INFO", "confirmed", "OK", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _race_teardown_on_replay(h, be, *, teardown: str):
+    await be.send_audio(b"\x01" * 2400)
+    task = asyncio.create_task(be.rollover())
+    await h.wait_until(lambda: be._rollover.replaying)
+    td = asyncio.create_task(
+        be.finish() if teardown == "finish" else be.abort()
+    )
+    await _advance_until_done(td, h.clock, 0.05)
+    t_after_td = h.clock.now()
+    await _advance_until_done(task, h.clock, 0.05)
+    return task, round(h.clock.now() - t_after_td, 3)
+
+
+async def _run_teardown_racing_replay(*, teardown: str):
+    dial, dials = _closing_dialer(close_on=set())
+    async with _goaway_session(
+        _confirm_script(repl_frame=None), connect=dial
+    ) as (h, be, _):
+        task, extra_wait_s = await _race_teardown_on_replay(
+            h, be, teardown=teardown
+        )
+        with pytest.raises(base.BackendOpenError) as exc_info:
+            await asyncio.wait_for(task, 2.0)
+        return {
+            "exc": type(exc_info.value).__name__,
+            "dials": dials[0],
+            "extra_wait_s": extra_wait_s,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["finish", "abort"])
+async def test_teardown_during_replay_exits_without_close_info_wait(teardown):
+    """Replay-path guard exits on teardown without waiting CLOSE_TIMEOUT_S."""
+    out, logs = await asyncio.wait_for(
+        _run_teardown_racing_replay(teardown=teardown), 5.0
+    )
+    want = {
+        "exc": "BackendOpenError",
+        "dials": 2,
+        "extra_wait_s": 0.0,
+        "records": [("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _fill_receive_queue(be) -> None:
+    for _ in range(ces_websocket.RECEIVE_QUEUE_MAXSIZE):
+        be._receive_queue.put_nowait(base.TurnComplete())
+
+
+def _gated_close_transport(close_ev: asyncio.Event):
+    async def recv_then_close():
+        await close_ev.wait()
+        raise websockets.exceptions.ConnectionClosedError(None, None)
+
+    return ces_server.FakeCesTransport(on_recv=recv_then_close)
+
+
+async def _run_abort_blocked_reader():
+    close_ev = asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        be = await _open_direct_confirmed(h, _gated_close_transport(close_ev))
+        reader = be._active.reader_task
+        _fill_receive_queue(be)
+        close_ev.set()
+        await h.wait_until(lambda: be._active is None)
+        await be.abort()
+        return {
+            "reader_done": reader.done(),
+            "tracked": len(be._reader_tasks),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_abort_cancels_reader_blocked_on_full_receive_queue():
+    """abort() cancels reader blocked on full queue after slot detach."""
+    out, logs = await asyncio.wait_for(_run_abort_blocked_reader(), 5.0)
+    want = {"reader_done": True, "tracked": 0}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_repl_reader_error_in_window():
+    fail_ev = asyncio.Event()
+
+    async def fail_recv():
+        await fail_ev.wait()
+        raise RuntimeError("socket exploded")
+
+    repl = ces_server.FakeCesTransport(on_recv=fail_recv)
+    async with _goaway_session(
+        _confirm_script(repl_frame=None), connect=_repl_dialer(repl)
+    ) as (h, be, pending):
+        await be.send_audio(b"\x04" * 160)
+        await _drive_rollover(be, h.clock, pending)
+        fail_ev.set()
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "ev": ev.outcome,
+            "kept": be._kept_input.buffered_bytes,
+            "pending_none": be._pending is None,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_replacement_reader_error_during_window_logs_one_failed():
+    """Replacement reader error during window logs one failed record."""
+    out, logs = await asyncio.wait_for(_run_repl_reader_error_in_window(), 5.0)
+    want = {
+        "ev": base.Outcome.FATAL,
+        "kept": 0,
+        "pending_none": True,
+        "records": [("INFO", "failed", "1006", "goaway", 1, None)],
     }
     harness.verify_contract_terms(out, expected=want, logs=logs)
