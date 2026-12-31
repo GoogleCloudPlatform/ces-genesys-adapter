@@ -2511,3 +2511,227 @@ async def test_finish_during_backoff_sleep_exits_without_rollover_error():
         "err_logs": [],
     }
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _gate_second_connect(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    async def connect(uri: str, **kwargs):
+        if h.connect_calls == 1:
+            started.set()
+            await gate.wait()
+        return await h.ces_connect(uri, **kwargs)
+
+    return connect
+
+
+async def _open_confirmed_goaway(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    gws = await h.start_v2(connect=_gate_second_connect(h, gate, started))
+    await h.exchange(harness.open_frame(), until="opened")
+    await h.wait_until(lambda: gws.call._backend._active.confirmed)
+    await h.trigger_goaway(0)
+    await asyncio.wait_for(started.wait(), 2.0)
+    return gws
+
+
+async def _record_audio_times(
+    ces: ces_server.FakeCesConnection, clk, times: list[float]
+) -> None:
+    for count in (1, 2, 3):
+        await ces.wait_for(
+            lambda _, k=count: sum(
+                "audio" in m.get("realtimeInput", {}) for m in ces.received
+            )
+            >= k
+        )
+        times.append(clk.now())
+
+
+def _make_mid_flush_1006_script(times: list[float], clk_ref: list[Any]):
+    async def script(index: int, ces: ces_server.FakeCesConnection):
+        await ces.wait_for(lambda m: "config" in m)
+        if index == 0:
+            await ces.send_audio(160)
+            return
+        if index == 1:
+            await ces.wait_for(lambda m: "audio" in m.get("realtimeInput", {}))
+            ces.connection.transport.abort()
+            return
+        await ces.send_audio(160)
+        await _record_audio_times(ces, clk_ref[0], times)
+
+    return script
+
+
+async def _push_three_rolling_items(call) -> None:
+    await call.send_audio(b"\x11" * 800)
+    await call.send_audio(b"\x22" * 800)
+    await call.send_dtmf("4")
+    await call.send_audio(b"\x33" * 800)
+
+
+async def _run_mid_flush_1006_order():
+    gate, started = asyncio.Event(), asyncio.Event()
+    times, clk_ref = [], []
+    cfg = harness.HarnessConfig(
+        script=_make_mid_flush_1006_script(times, clk_ref)
+    )
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        clk_ref.append(h.clock)
+        gws = await _open_confirmed_goaway(h, gate, started)
+        await _push_three_rolling_items(gws.call)
+        gate.set()
+        await h.wait_until(
+            lambda: len(times) >= 3 and gws.call.state.value == "active",
+            step_s=0.05,
+        )
+        ces2 = h.ces_server.connections[2]
+        return (
+            dict(
+                items=_input_items(ces2.received),
+                flush_gap_ms=round((times[2] - times[1]) * 1000),
+                state=gws.call.state.value,
+                connects=h.connect_calls,
+            ),
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_mid_flush_1006_replays_kept_then_unsent_buffer_head():
+    """Mid-flush 1006 replays kept input then unsent tail at 2x without dups."""
+    out, logs = await asyncio.wait_for(_run_mid_flush_1006_order(), 5.0)
+    logs.verify_events(["ces_recv_goaway", "ces_goaway_rollover"])
+    want = dict(
+        items=[
+            ("audio", b"\x11" * 800),
+            ("audio", b"\x22" * 800),
+            ("dtmf", "4"),
+            ("audio", b"\x33" * 800),
+        ],
+        flush_gap_ms=50,
+        state="active",
+        connects=3,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _abort_on_audio_script(index: int, ces: ces_server.FakeCesConnection):
+    await ces.wait_for(lambda m: "config" in m)
+    if index == 0:
+        await ces.send_audio(160)
+        return
+    await ces.wait_for(lambda m: "audio" in m.get("realtimeInput", {}))
+    ces.connection.transport.abort()
+
+
+async def _run_repeated_mid_flush_unconfirmed():
+    gate, started = asyncio.Event(), asyncio.Event()
+    cfg = harness.HarnessConfig(script=_abort_on_audio_script)
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        gws = await _open_confirmed_goaway(h, gate, started)
+        await gws.call.send_audio(b"\x11" * 3200)
+        gate.set()
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events),
+            step_s=0.1,
+        )
+        return dict(
+            end_cause=h.call_outcome()["end_cause"],
+            end_code=h.call_outcome()["end_code"],
+            connect_calls=h.connect_calls,
+        )
+
+
+async def _confirm_repl_and_abort(
+    h: harness.AdapterTestHarness, gws, gate: asyncio.Event
+) -> dict[str, object]:
+    gate.set()
+    await h.wait_until(
+        lambda: len(h.ces_server.connections) >= 2
+        and gws.call._backend._pending is not None
+    )
+    await h.clock.advance(2.1)
+    await h.wait_until(
+        lambda: gws.call._backend._active is not None
+        and gws.call._backend._active.confirmed
+    )
+    h.ces_server.connections[1].connection.transport.abort()
+    await h.wait_until(
+        lambda: any(e.log_type == "call_end" for e in h.logs.events), step_s=0.1
+    )
+    return dict(
+        end_cause=h.call_outcome()["end_cause"],
+        end_code=h.call_outcome()["end_code"],
+        connect_calls=h.connect_calls,
+    )
+
+
+async def _run_repeated_mid_flush_confirmed():
+    gate, started = asyncio.Event(), asyncio.Event()
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2(connect=_gate_second_connect(h, gate, started))
+        await h.exchange(harness.open_frame(), until="opened")
+        await h.ces_server.connections[0].send_audio(160)
+        await h.wait_until(lambda: gws.call._backend._active.confirmed)
+        h.ces_server.connections[0].connection.transport.abort()
+        await asyncio.wait_for(started.wait(), 2.0)
+        await gws.call.send_audio(b"\x22" * 3200)
+        return await _confirm_repl_and_abort(h, gws, gate)
+
+
+async def _run_repeated_mid_flush_budgets():
+    return dict(
+        unconfirmed=await _run_repeated_mid_flush_unconfirmed(),
+        confirmed=await _run_repeated_mid_flush_confirmed(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_repeated_mid_flush_failures_respect_budgets_then_end():
+    """Repeated mid-flush 1006 obeys restart and single resume budgets."""
+    out = await asyncio.wait_for(_run_repeated_mid_flush_budgets(), 5.0)
+    want = dict(
+        unconfirmed=dict(
+            end_cause="backend_error", end_code="1006", connect_calls=5
+        ),
+        confirmed=dict(
+            end_cause="backend_error", end_code="1006", connect_calls=2
+        ),
+    )
+    harness.verify_contract_terms(out, expected=want)
+
+
+async def _run_buffer_overflow_warnings():
+    gate, started = asyncio.Event(), asyncio.Event()
+    cfg = harness.HarnessConfig(
+        script=_confirm_script(
+            repl_frame={"sessionOutput": {"turnCompleted": True}}
+        )
+    )
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        gws = await _open_confirmed_goaway(h, gate, started)
+        await gws.call._backend.send_audio(b"\x01" * 81600)
+        await gws.call.send_audio(b"\x02" * 80800)
+        gate.set()
+        await h.wait_until(lambda: gws.call.state.value == "active", step_s=0.1)
+        drops = [
+            (e.level, e.record.get("buffer"), e.record.get("dropped_bytes"))
+            for e in h.logs.events
+            if e.log_type == "input_buffer_dropped"
+        ]
+        return dict(drops=sorted(drops), state=gws.call.state.value), h.logs
+
+
+@pytest.mark.asyncio
+async def test_buffer_overflow_emits_one_warning_per_dropping_buffer():
+    """Overflowing kept and rolling buffers emits one warning per buffer."""
+    out, logs = await asyncio.wait_for(_run_buffer_overflow_warnings(), 5.0)
+    logs.verify_events(["input_buffer_dropped"])
+    want = dict(
+        drops=[("WARNING", "kept", 1600), ("WARNING", "rolling", 800)],
+        state="active",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)

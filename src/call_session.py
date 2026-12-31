@@ -1387,7 +1387,7 @@ class CallSession:
             flush_task.cancel()
 
     async def _rollover_loop(self) -> None:
-        """Runs serialized backend rollovers until ACTIVE."""
+        """Runs serialized backend rollovers and paced flushes until ACTIVE."""
         try:
             while await self._run_rollover_step():
                 pass
@@ -1395,6 +1395,7 @@ class CallSession:
         except Exception as err:  # pylint: disable=broad-exception-caught
             await self._fail_rollover_unexpected(err)
         finally:
+            self._emit_rolling_buffer_drops()
             self._rollover_state.task = None
             await _cancel_tasks((self._rollover_state.flush_task,))
             self._rollover_state.flush_task = None
@@ -1407,6 +1408,7 @@ class CallSession:
                 "rollover_task_error", {"exc_type": type(err).__name__}
             ),
         )
+        self._emit_rolling_buffer_drops()
         await self._fail_mid_call(_unexpected_stream_end_error(None))
 
     def _cancel_rollover_nowait(self) -> None:
@@ -1422,21 +1424,27 @@ class CallSession:
         self._clear_rolling_buffer()
 
     def _finish_rollover_to_active(self) -> None:
-        """Returns ROLLING state to ACTIVE, clearing buffer on pending end."""
+        """Logs rolling buffer drops and returns ROLLING state to ACTIVE."""
         if self._state is not CallState.ROLLING:
             return
         if self._is_end_pending():
             self._clear_rolling_buffer()
+        self._emit_rolling_buffer_drops()
         self._rollover_state.active_since_enter = False
         self.transition_state(CallState.ACTIVE)
 
     async def _run_rollover_step(self) -> bool:
-        """Runs one rollover step; returns True if more work waits."""
+        """Runs one rollover or flush step; returns True if more work waits."""
         pending = self._rollover_state.pending
         if pending is not None:
             self._rollover_state.pending = None
             return await self._execute_pending_rollover(pending)
-        return self._rollover_state.pending is not None
+        if not await self._run_cancellable_flush():
+            return self._rollover_state.pending is not None
+        return (
+            self._rollover_state.pending is not None
+            or not self._rolling_buffer.is_empty
+        )
 
     async def _execute_pending_rollover(self, outcome: base.Outcome) -> bool:
         """Re-checks veto and executes one serialized `backend.rollover()`."""
@@ -1458,16 +1466,89 @@ class CallSession:
         try:
             await self._backend.rollover()
         except base.BackendOpenError as err:
+            self._emit_rolling_buffer_drops()
             await self._fail_mid_call(_open_error_to_fatal(err))
             return False
         return True
 
-    def _clear_rolling_buffer(self) -> None:
-        """Clears caller audio from memory."""
+    async def _run_cancellable_flush(self) -> bool:
+        """Flushes rolling buffer in a subtask cancellable on retry."""
+        self._rollover_state.flush_cancelled_for_retry = False
+        self._rollover_state.flush_task = asyncio.create_task(
+            self._flush_rolling_buffer()
+        )
+        try:
+            await self._rollover_state.flush_task
+        except asyncio.CancelledError:
+            return await self._handle_flush_cancelled()
+        except base.BackendSendError:
+            await self._fail_flush_send_error()
+            return False
+        finally:
+            self._reset_flush_state()
+        return True
+
+    async def _fail_flush_send_error(self) -> None:
+        """Logs rolling drops and ends call on mid-flush `BackendSendError`."""
+        self._emit_rolling_buffer_drops()
+        await self._fail_mid_call(_unexpected_stream_end_error(None))
+
+    def _reset_flush_state(self) -> None:
+        """Clears active flush task handle and retry-cancel flag."""
+        self._rollover_state.flush_task = None
+        self._rollover_state.flush_cancelled_for_retry = False
+
+    async def _handle_flush_cancelled(self) -> bool:
+        """Distinguishes mid-flush retry cancellation from external cancel."""
+        current = asyncio.current_task()
+        self_cancelled = current is not None and current.cancelling() > 0
+        if (
+            self._rollover_state.flush_cancelled_for_retry
+            and not self_cancelled
+        ):
+            return False
+        await _cancel_tasks((self._rollover_state.flush_task,))
+        raise asyncio.CancelledError
+
+    async def _flush_rolling_buffer(self) -> None:
+        """Flushes buffered input at up to 2x real time, preserving tail."""
+        config = audio_lib.ReplayConfig(
+            clock=self._clock.now, sleep=self._clock.sleep
+        )
+        await audio_lib.pace_replay(
+            iter(self._rolling_buffer.pop_next_chunk, None),
+            self._backend.send_audio,
+            self._backend.send_dtmf,
+            config=config,
+        )
+
+    def _emit_rolling_buffer_drops(self) -> None:
+        """Logs `input_buffer_dropped` once if the rolling buffer dropped."""
         if not self._rollover_state.active_since_enter:
             return
+        dropped = self._rolling_buffer.take_dropped_bytes()
+        if dropped > 0:
+            self._log_input_buffer_dropped("rolling", dropped)
+
+    def _clear_rolling_buffer(self) -> None:
+        """Logs pending rolling drops and clears caller audio from memory."""
+        if not self._rollover_state.active_since_enter:
+            return
+        self._emit_rolling_buffer_drops()
         self._rolling_buffer.clear()
         self._rollover_state.active_since_enter = False
+
+    def _log_input_buffer_dropped(
+        self, buffer_name: str, dropped_bytes: int
+    ) -> None:
+        """Emits `input_buffer_dropped` warning once per dropping buffer."""
+        logger.warning(
+            "Dropped oldest caller audio from input buffer",
+            extra=self.log_extra(
+                "input_buffer_dropped",
+                {"buffer": buffer_name, "dropped_bytes": dropped_bytes},
+            ),
+        )
 
     _V2_EVENT_HANDLERS: Mapping[
         type[Any],
