@@ -48,6 +48,7 @@ PACER_DRAIN_TIMEOUT_S = 25.0
 PLAYBACK_DRAIN_CAP_S = 1.5
 # Fixed maximum call duration before clean forced disconnect (under 3,600 s).
 CALL_DURATION_LIMIT_S = 3540.0
+ROLLOVER_VETO_WINDOW_S = 30.0
 _MAX_LOGGED_DROPPED_KEYS = 64
 _MAX_LOGGED_KEY_LEN = 128
 
@@ -78,6 +79,13 @@ _REQUIRED_SYS_ERROR_BY_CAUSE: Mapping[str, str] = {
     "duration_limit": base.SYS_ERROR_CALL_DURATION_LIMIT,
     "instance_shutdown": base.SYS_ERROR_INSTANCE_SHUTDOWN,
 }
+_ROLLOVER_OUTCOMES = frozenset(
+    {
+        base.Outcome.ROLLOVER,
+        base.Outcome.RESTART,
+        base.Outcome.RESTART_WARN,
+    }
+)
 
 
 def _full_jitter(cap_s: float) -> float:
@@ -95,6 +103,17 @@ def _optional_elapsed_ms(start: float | None, end: float | None) -> int | None:
     if start is None or end is None:
         return None
     return _elapsed_ms(start, end)
+
+
+def _open_error_to_fatal(err: base.BackendOpenError) -> base.BackendError:
+    """Converts a terminal rollover `BackendOpenError` to fatal error."""
+    return base.BackendError(
+        code=err.code,
+        sys_error=err.sys_error,
+        is_availability_error=err.is_availability_error,
+        caller_info=err.caller_info,
+        outcome=base.Outcome.FATAL,
+    )
 
 
 def _setup_deadline_error() -> base.BackendOpenError:
@@ -158,6 +177,19 @@ _ALLOWED_STATE_TRANSITIONS: Mapping[CallState, frozenset[CallState]] = {
 _TERMINAL_OR_ENDING_STATES = frozenset(
     {CallState.ENDING, CallState.HANGING_UP, CallState.CLOSED}
 )
+
+
+class RolloverDecision(enum.Enum):
+    """Decision returned by the rollover veto check.
+
+    Invariant:
+      Partitions every `(state, outcome, remaining_duration_s)` into exactly
+      one action: PROCEED, IGNORE, or END_AT_LIMIT.
+    """
+
+    PROCEED = "proceed"
+    IGNORE = "ignore"
+    END_AT_LIMIT = "end_at_limit"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -253,6 +285,23 @@ class _CallTiming:
     opened_at: float | None = None
     last_agent_activity_at: float | None = None
     turn_first_audio_at: float | None = None
+
+
+@dataclasses.dataclass
+class _RolloverState:
+    """Serialized rollover and flush coordination state for one call.
+
+    Invariant:
+      At most one `task` and one `flush_task` execute concurrently;
+      `flush_cancelled_for_retry` is True only during an internal mid-flush
+      retry cancellation and never suppresses external cancellation.
+    """
+
+    task: asyncio.Task[None] | None = None
+    flush_task: asyncio.Task[None] | None = None
+    pending: base.Outcome | None = None
+    flush_cancelled_for_retry: bool = False
+    active_since_enter: bool = False
 
 
 @dataclasses.dataclass
@@ -390,6 +439,7 @@ class CallSession:
         self._clock = resolved.clock
         self._jitter = resolved.jitter
         self._timing = _CallTiming(accepted_at=self._clock.now())
+        self._rollover_state = _RolloverState()
         self._teardown = _TeardownState()
         self.genesys_conv_id: str | None = None
         self.session_id: str | None = None
@@ -416,6 +466,7 @@ class CallSession:
         self._start: base.SessionStart | None = None
         self._final_params: dict[str, Any] = {}
         self._inbound: asyncio.Queue[bytes] = asyncio.Queue()
+        self._rolling_buffer = audio_lib.OrderedInputBuffer()
         self._listen_task: asyncio.Task[None] | None = None
         self._rollover_task: asyncio.Task[None] | None = None
         self._silence_task: asyncio.Task[None] | None = None
@@ -486,7 +537,10 @@ class CallSession:
         )
 
     async def _fail_mid_call(self, event: base.BackendError) -> None:
-        """Routes fatal mid-call backend error to teardown and single end."""
+        """Routes mid-call backend error to single resume or fatal teardown."""
+        if event.outcome is base.Outcome.RESTART_WARN:
+            await self._on_rollover_signal(event)
+            return
         if not self._claim_ending("backend_error"):
             return
         record = CallEndRecord(
@@ -522,6 +576,7 @@ class CallSession:
 
     async def _finalize_aborted_call(self, record: CallEndRecord) -> None:
         """Transitions to CLOSED, unregisters, emits `call_end`, and aborts."""
+        self._cancel_rollover_nowait()
         self._close_call(record)
         await self._backend.abort()
 
@@ -612,8 +667,12 @@ class CallSession:
             health.health_checker.record_ces_event(0.0, is_error=True)
 
     async def _cancel_active_rollover_for_end(self) -> None:
-        """Cancels active rollover (no-op until rollover lands)."""
-        return
+        """Cancels active rollover (aborting replacement socket first)."""
+        self._rollover_state.pending = None
+        await _cancel_tasks(
+            (self._rollover_state.flush_task, self._rollover_state.task)
+        )
+        self._clear_rolling_buffer()
 
     async def _cancel_tasks_for_ending(self) -> None:
         """Cancels rollover, duration timer, silence, and listener tasks."""
@@ -1028,6 +1087,9 @@ class CallSession:
 
     async def _send_audio_v2(self, chunk: bytes) -> None:
         """Routes caller audio by `CallState` and handles fatal send errors."""
+        if self._state is CallState.ROLLING:
+            self._rolling_buffer.append_audio(chunk)
+            return
         if self._state is not CallState.ACTIVE:
             return
         try:
@@ -1058,6 +1120,9 @@ class CallSession:
 
     async def _send_dtmf_v2(self, digit: str) -> None:
         """Routes caller DTMF by `CallState`; send failure keeps call open."""
+        if self._state is CallState.ROLLING:
+            self._rolling_buffer.append_dtmf(digit)
+            return
         if self._state is not CallState.ACTIVE:
             return
         try:
@@ -1278,10 +1343,131 @@ class CallSession:
         return False
 
     async def _handle_backend_error(self, event: base.BackendError) -> bool:
-        """Routes fatal mid-call backend errors to teardown."""
+        """Routes rollover/restart signals or fatal mid-call errors."""
+        if event.outcome in _ROLLOVER_OUTCOMES:
+            return await self._on_rollover_signal(event)
         await self._fail_mid_call(event)
         self.backend_data_received.set()
         return False
+
+    async def _on_rollover_signal(self, event: base.BackendError) -> bool:
+        """Applies rollover veto and starts or queues serialized rollover."""
+        decision = self._check_rollover_veto(event.outcome)
+        if decision is RolloverDecision.END_AT_LIMIT:
+            await self._on_duration_limit()
+            return False
+        if decision is RolloverDecision.IGNORE:
+            return True
+        self._enqueue_rollover(event.outcome)
+        return True
+
+    def _check_rollover_veto(self, outcome: base.Outcome) -> RolloverDecision:
+        """Returns PROCEED, IGNORE, or END_AT_LIMIT under the rollover veto."""
+        if self._is_end_pending() or outcome not in _ROLLOVER_OUTCOMES:
+            return RolloverDecision.IGNORE
+        if self._remaining_duration_s() >= ROLLOVER_VETO_WINDOW_S:
+            return RolloverDecision.PROCEED
+        if outcome is base.Outcome.ROLLOVER:
+            return RolloverDecision.IGNORE
+        return RolloverDecision.END_AT_LIMIT
+
+    def _enqueue_rollover(self, outcome: base.Outcome) -> None:
+        """Enters ROLLING and starts or re-triggers the rollover loop."""
+        self._rollover_state.pending = outcome
+        if self._state is CallState.ACTIVE:
+            self._rollover_state.active_since_enter = True
+            self.transition_state(CallState.ROLLING)
+            self._rollover_state.task = asyncio.create_task(
+                self._rollover_loop()
+            )
+            return
+        flush_task = self._rollover_state.flush_task
+        if flush_task is not None and not flush_task.done():
+            self._rollover_state.flush_cancelled_for_retry = True
+            flush_task.cancel()
+
+    async def _rollover_loop(self) -> None:
+        """Runs serialized backend rollovers until ACTIVE."""
+        try:
+            while await self._run_rollover_step():
+                pass
+            self._finish_rollover_to_active()
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            await self._fail_rollover_unexpected(err)
+        finally:
+            self._rollover_state.task = None
+            await _cancel_tasks((self._rollover_state.flush_task,))
+            self._rollover_state.flush_task = None
+
+    async def _fail_rollover_unexpected(self, err: Exception) -> None:
+        """Logs a rollover-task bug and ends the call instead of ROLLING."""
+        logger.error(
+            "Rollover task failed",
+            extra=self.log_extra(
+                "rollover_task_error", {"exc_type": type(err).__name__}
+            ),
+        )
+        await self._fail_mid_call(_unexpected_stream_end_error(None))
+
+    def _cancel_rollover_nowait(self) -> None:
+        """Cancels rollover and flush tasks unawaited; clears caller audio."""
+        self._rollover_state.pending = None
+        current = asyncio.current_task()
+        for task in (
+            self._rollover_state.flush_task,
+            self._rollover_state.task,
+        ):
+            if task is not None and task is not current:
+                task.cancel()
+        self._clear_rolling_buffer()
+
+    def _finish_rollover_to_active(self) -> None:
+        """Returns ROLLING state to ACTIVE, clearing buffer on pending end."""
+        if self._state is not CallState.ROLLING:
+            return
+        if self._is_end_pending():
+            self._clear_rolling_buffer()
+        self._rollover_state.active_since_enter = False
+        self.transition_state(CallState.ACTIVE)
+
+    async def _run_rollover_step(self) -> bool:
+        """Runs one rollover step; returns True if more work waits."""
+        pending = self._rollover_state.pending
+        if pending is not None:
+            self._rollover_state.pending = None
+            return await self._execute_pending_rollover(pending)
+        return self._rollover_state.pending is not None
+
+    async def _execute_pending_rollover(self, outcome: base.Outcome) -> bool:
+        """Re-checks veto and executes one serialized `backend.rollover()`."""
+        decision = self._check_rollover_veto(outcome)
+        if decision is RolloverDecision.END_AT_LIMIT:
+            await self._on_duration_limit()
+            return False
+        if decision is RolloverDecision.IGNORE:
+            return not self._is_end_pending()
+        return await self._call_backend_rollover()
+
+    async def _call_backend_rollover(self) -> bool:
+        """Awaits `backend.rollover()`, routing open errors to teardown.
+
+        Contract: cancelling `backend.rollover()` must abort any half-open
+        replacement transport before unwinding so an end while ROLLING aborts
+        the replacement socket first.
+        """
+        try:
+            await self._backend.rollover()
+        except base.BackendOpenError as err:
+            await self._fail_mid_call(_open_error_to_fatal(err))
+            return False
+        return True
+
+    def _clear_rolling_buffer(self) -> None:
+        """Clears caller audio from memory."""
+        if not self._rollover_state.active_since_enter:
+            return
+        self._rolling_buffer.clear()
+        self._rollover_state.active_since_enter = False
 
     _V2_EVENT_HANDLERS: Mapping[
         type[Any],
@@ -1620,6 +1806,7 @@ class CallSession:
 
     async def _finish_hangup(self, cause: str, *, was_opening: bool) -> None:
         """Closes hangup state, emits `call_end`, and aborts or finishes."""
+        self._cancel_rollover_nowait()
         record = CallEndRecord(cause=cause)
         if was_opening:
             await self._finalize_aborted_call(record)

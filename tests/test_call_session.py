@@ -1987,3 +1987,296 @@ async def test_concurrent_duration_limit_and_hangup_emits_exact_single_end(
     out, logs = await runner()
     logs.verify_events(["call_end"])
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+_D = call_session.RolloverDecision
+_O = base.Outcome
+_VETO_CASES = [
+    pytest.param(
+        (3510.0, False, _O.ROLLOVER), _D.PROCEED, id="at_30s_rollover"
+    ),
+    pytest.param((3510.0, False, _O.RESTART), _D.PROCEED, id="at_30s_restart"),
+    pytest.param(
+        (3510.0, False, _O.RESTART_WARN), _D.PROCEED, id="at_30s_restart_warn"
+    ),
+    pytest.param(
+        (3510.001, False, _O.ROLLOVER), _D.IGNORE, id="under_30s_rollover"
+    ),
+    pytest.param(
+        (3510.001, False, _O.RESTART), _D.END_AT_LIMIT, id="under_30s_restart"
+    ),
+    pytest.param(
+        (3510.001, False, _O.RESTART_WARN),
+        _D.END_AT_LIMIT,
+        id="under_30s_restart_warn",
+    ),
+    pytest.param((3510.0, False, _O.FATAL), _D.IGNORE, id="fatal_ignored"),
+    pytest.param(
+        (3510.0, False, _O.OUTCOME_UNSPECIFIED),
+        _D.IGNORE,
+        id="unspecified_ignored",
+    ),
+    pytest.param(
+        (3530.0, True, _O.RESTART), _D.IGNORE, id="end_pending_beats_restart"
+    ),
+]
+
+
+async def _eval_veto_case(
+    elapsed_s: float, end_pending: bool, outcome: base.Outcome
+) -> call_session.RolloverDecision:
+    sess, _, _, clk = _build_session(setup_path=(_S.ACTIVE,))
+    await clk.advance(elapsed_s)
+    sess.endsession_received = end_pending
+    return sess._check_rollover_veto(outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,want", _VETO_CASES)
+async def test_rollover_veto_boundary_at_30s_and_end_pending_precedence(
+    case, want
+):
+    """Exact 30 s proceeds; under-30 s splits; end-pending beats RESTART."""
+    decision = await _eval_veto_case(*case)
+    harness.verify_contract_terms(
+        {"decision": decision}, expected={"decision": want}
+    )
+
+
+async def _route_active_input() -> dict[str, object]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        await gws.call.send_audio(b"\xaa" * 160)
+        await gws.call.send_dtmf("5")
+        await ces.wait_for(
+            lambda m: m.get("realtimeInput", {}).get("dtmf") == "5"
+        )
+        sent = sum(
+            1 for m in ces.received if "audio" in m.get("realtimeInput", {})
+        )
+        return {"sent_audio": sent, "rolling": []}
+
+
+async def _route_rolling_input() -> dict[str, object]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, ces = await _open_harness_call(h)
+        gws.call.transition_state(_S.ROLLING)
+        await gws.call.send_audio(b"\xbb" * 160)
+        await gws.call.send_dtmf("7")
+        await gws.call.send_audio(b"\xcc" * 160)
+        sent = sum(
+            1 for m in ces.received if "audio" in m.get("realtimeInput", {})
+        )
+        items = [
+            (it.kind, it.data) for it in gws.call._rolling_buffer.peek_items()
+        ]
+        return {"sent_audio": sent, "rolling": items}
+
+
+def _make_dropped_route(path: tuple[call_session.CallState, ...]):
+    async def _run() -> dict[str, object]:
+        sess, _, _, _ = _build_session(setup_path=path)
+        await sess.send_audio(b"\x01" * 160)
+        await sess.send_dtmf("9")
+        return {
+            "sent_audio": 0,
+            "rolling": list(sess._rolling_buffer.peek_items()),
+        }
+
+    return _run
+
+
+_STATE_ROUTING_CASES = [
+    pytest.param(
+        _route_active_input, {"sent_audio": 1, "rolling": []}, id="active"
+    ),
+    pytest.param(
+        _route_rolling_input,
+        {
+            "sent_audio": 0,
+            "rolling": [
+                ("audio", b"\xbb" * 160),
+                ("dtmf", "7"),
+                ("audio", b"\xcc" * 160),
+            ],
+        },
+        id="rolling",
+    ),
+    pytest.param(
+        _make_dropped_route(()), {"sent_audio": 0, "rolling": []}, id="opening"
+    ),
+    pytest.param(
+        _make_dropped_route((_S.ACTIVE, _S.ENDING)),
+        {"sent_audio": 0, "rolling": []},
+        id="ending",
+    ),
+    pytest.param(
+        _make_dropped_route((_S.ACTIVE, _S.HANGING_UP)),
+        {"sent_audio": 0, "rolling": []},
+        id="hanging_up",
+    ),
+    pytest.param(
+        _make_dropped_route((_S.ACTIVE, _S.ENDING, _S.CLOSED)),
+        {"sent_audio": 0, "rolling": []},
+        id="closed",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner,want", _STATE_ROUTING_CASES)
+async def test_send_audio_dtmf_and_pause_respect_call_state_routing(
+    runner, want
+):
+    """Audio/DTMF forward in ACTIVE, buffer in ROLLING, drop in other states."""
+    out = await asyncio.wait_for(runner(), 5.0)
+    harness.verify_contract_terms(out, expected=want)
+
+
+async def _run_unexpected_rollover_task_error():
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws, _ = await _open_harness_call(h)
+
+        async def boom():
+            raise RuntimeError("secret-rollover-boom")
+
+        gws.call._backend.rollover = boom
+        await h.trigger_goaway(0)
+        await _wait_call_end(h)
+        err_recs = [
+            e for e in h.logs.events if e.log_type == "rollover_task_error"
+        ]
+        schema = telemetry.load_log_event_schema()
+        out = {
+            **h.call_outcome(),
+            "state": gws.call.state,
+            "err_logs": [
+                (e.level, e.record.get("exc_type"), "error" in e.record)
+                for e in err_recs
+            ],
+            "schema_errs": [
+                err
+                for e in err_recs
+                for err in telemetry.validate_log_record(e.record, schema)
+            ],
+            "secret_in_wire": "secret-rollover-boom" in str(h.genesys.sent),
+            "rolling_bytes": gws.call._rolling_buffer.buffered_bytes,
+            "aborts": h.ces_aborts,
+        }
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_task_unexpected_error_logs_and_ends_call():
+    """Unexpected rollover task error logs exc_type only and ends call."""
+    out, logs = await asyncio.wait_for(
+        _run_unexpected_rollover_task_error(), 5.0
+    )
+    logs.verify_events(["rollover_task_error", "call_end"])
+    want = dict(
+        opened=1,
+        closed=0,
+        disc_reason="error",
+        disc_info=base.INFO_SESSION_ENDED_UNEXPECTEDLY,
+        disc_vars=None,
+        end_cause="backend_error",
+        end_code=None,
+        end_sys_error=None,
+        end_n=1,
+        retries=[],
+        warnings=0,
+        readiness_events=1,
+        readiness_errors=0,
+        state=_S.CLOSED,
+        err_logs=[("ERROR", "RuntimeError", False)],
+        schema_errs=[],
+        secret_in_wire=False,
+        rolling_bytes=0,
+        aborts=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+    harness.verify_log_absent(logs, text="secret-rollover-boom")
+
+
+def _stall_second_connect(
+    h: harness.AdapterTestHarness, gate: asyncio.Event, started: asyncio.Event
+):
+    async def connect(uri: str, **kwargs):
+        if h.connect_calls >= 1:
+            started.set()
+            await gate.wait()
+        return await h.ces_connect(uri, **kwargs)
+
+    return connect
+
+
+async def _cancel_hangup_while_rolling(
+    h: harness.AdapterTestHarness, gws, *, gate: asyncio.Event
+) -> dict[str, object]:
+    rtask = gws.call._rollover_state.task
+    await gws.call.send_audio(b"\x11" * 1600)
+    h.genesys.push(harness.close_frame())
+    await asyncio.wait_for(h.genesys_send_paused.wait(), 2.0)
+    await h.cancel_connection()
+    gate.set()
+    await asyncio.wait_for(asyncio.wait((rtask,)), 2.0)
+    return dict(
+        state=gws.call.state,
+        rtask_done=rtask.done(),
+        rolling_bytes=gws.call._rolling_buffer.buffered_bytes,
+        connect_calls=h.connect_calls,
+        end_n=h.call_outcome()["end_n"],
+        end_cause=h.call_outcome()["end_cause"],
+    )
+
+
+async def _run_hangup_cancelled_in_closed_ack_rolling():
+    gate, started = asyncio.Event(), asyncio.Event()
+    h = harness.AdapterTestHarness.ces_default().with_slow_genesys_send(
+        "closed"
+    )
+    async with h:
+        gws = await h.start_v2(connect=_stall_second_connect(h, gate, started))
+        await h.exchange(harness.open_frame(), until="opened")
+        await h.trigger_goaway(0)
+        await asyncio.wait_for(started.wait(), 2.0)
+        out = await _cancel_hangup_while_rolling(h, gws, gate=gate)
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_hangup_cancelled_in_closed_ack_while_rolling_cancels_loop():
+    """Hang-up cancelled in closed ack cancels rollover and clears buffer."""
+    out, logs = await asyncio.wait_for(
+        _run_hangup_cancelled_in_closed_ack_rolling(), 5.0
+    )
+    logs.verify_events(["call_end"])
+    want = dict(
+        state=_S.CLOSED,
+        rtask_done=True,
+        rolling_bytes=0,
+        connect_calls=1,
+        end_n=1,
+        end_cause="caller_close",
+    )
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _run_loop_exit_with_end_pending() -> dict[str, object]:
+    sess, _, _, _ = _build_session(setup_path=(_S.ACTIVE, _S.ROLLING))
+    sess._rollover_state.active_since_enter = True
+    sess._rolling_buffer.append_audio(b"\x22" * 1600)
+    sess.endsession_received = True
+    sess._finish_rollover_to_active()
+    return dict(
+        state=sess.state,
+        rolling_bytes=sess._rolling_buffer.buffered_bytes,
+        active_flag=sess._rollover_state.active_since_enter,
+    )
+
+
+def test_rollover_loop_exit_with_end_pending_clears_rolling_buffer():
+    """Rollover loop exit with an end pending clears caller audio buffer."""
+    out = _run_loop_exit_with_end_pending()
+    want = dict(state=_S.ACTIVE, rolling_bytes=0, active_flag=False)
+    harness.verify_contract_terms(out, expected=want)
