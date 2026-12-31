@@ -33,6 +33,7 @@ import websockets
 from websockets.protocol import State
 
 from .auth import auth_provider
+from .backends import factory
 from .backends.base import Clock
 from .backends.base import SystemClock
 from .detached_tasks import DEFAULT_DETACHED_TASK_CAP
@@ -53,6 +54,9 @@ setup_logger()
 logger = logging.getLogger(__name__)
 
 _SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+UPGRADE_REJECT_REASONS: frozenset[str] = frozenset(
+    {"container_draining", "auth_health_failed"}
+)
 
 
 def _call_saved_handler(signum: int, saved_handler: Any) -> None:
@@ -148,6 +152,24 @@ def install_signal_handlers(
     return SignalHandlerRegistration(
         coordinator=coordinator,
         restore=lambda: _restore_saved_signals(saved, installed),
+    )
+
+
+async def _reject_upgrade(websocket: WebSocket, reason: str) -> None:
+    """Validates `reason`, logs `upgrade_rejected`, closes 1013 pre-accept."""
+    if reason not in UPGRADE_REJECT_REASONS:
+        raise ValueError(f"Unsupported upgrade rejection reason: {reason!r}")
+    logger.warning(
+        "WebSocket upgrade rejected before accept",
+        extra={
+            "log_type": "upgrade_rejected",
+            "connectivity_mode": factory.DEFAULT_MODE,
+            "reason": reason,
+        },
+    )
+    await websocket.close(
+        code=status.WS_1013_TRY_AGAIN_LATER,
+        reason="Service Unavailable",
     )
 
 
@@ -345,14 +367,11 @@ async def readiness_check():
 async def websocket_endpoint(websocket: WebSocket):
 
     # Validation 1: Check Container Draining / Auth Health -> WS 1013
-    if (
-        health_checker.is_draining
-        or not await health_checker.check_auth_health()
-    ):
-        await websocket.close(
-            code=status.WS_1013_TRY_AGAIN_LATER,
-            reason="Service Unavailable",
-        )
+    if health_checker.is_draining:
+        await _reject_upgrade(websocket, "container_draining")
+        return
+    if not await health_checker.check_auth_health():
+        await _reject_upgrade(websocket, "auth_health_failed")
         return
 
     # Validation 2: Verify Request Signatures / API Key -> 401 / WS 1008
