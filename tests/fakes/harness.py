@@ -156,6 +156,15 @@ class _StepView:
     expected_types: tuple[str, ...]
 
 
+@dataclasses.dataclass(frozen=True)
+class PeerCall:
+    """Isolated concurrent call handle sharing the harness CES server."""
+
+    label: str
+    genesys: FakeGenesysSocket
+    gws: genesys_ws.GenesysWS
+
+
 class _OpenCallCounter:
     """Tracks registered open calls in `AdapterTestHarness`."""
 
@@ -190,6 +199,7 @@ class AdapterTestHarness:
         self.health = health.HealthChecker()
         self.logs = LogCapture(cfg.logger_name, sink=cfg.log_sink)
         self._tasks: list[asyncio.Task[Any]] = []
+        self._peer_sockets: list[FakeGenesysSocket] = []
         self._entered = False
         self._failed = False
         self._closed = False
@@ -231,14 +241,9 @@ class AdapterTestHarness:
         """Builds the AudioHook null-UUID connection probe preset."""
         return cls("probe_call", config)
 
-    async def start_v2(
+    def _build_genesys_deps(
         self, *, connect=None, auth=None, tracker=None
-    ) -> genesys_ws.GenesysWS:
-        """Starts real `GenesysWS` + v2 `CallSession` against fake leaves."""
-        self._require_entered()
-        await self._srv_stack.enter_async_context(self.ces_server)
-        self._prev_hc = health.health_checker
-        health.health_checker = self.health
+    ) -> genesys_ws.GenesysDeps:
         backend_deps = ces_websocket.CesBackendDeps(
             connect=connect or self.ces_connect,
             auth_client=auth or FakeCesAuthClient(),
@@ -256,16 +261,45 @@ class AdapterTestHarness:
                 log_extra, url, deps=backend_deps
             )
 
-        genesys_deps = genesys_ws.GenesysDeps(
+        return genesys_ws.GenesysDeps(
             backend_factory=make_backend,
             detached_tasks=detached,
             open_calls=self.open_calls,
             clock=self.clock,
         )
+
+    async def start_v2(
+        self, *, connect=None, auth=None, tracker=None
+    ) -> genesys_ws.GenesysWS:
+        """Starts real `GenesysWS` + v2 `CallSession` against fake leaves."""
+        self._require_entered()
+        await self._srv_stack.enter_async_context(self.ces_server)
+        self._prev_hc = health.health_checker
+        health.health_checker = self.health
+        genesys_deps = self._build_genesys_deps(
+            connect=connect, auth=auth, tracker=tracker
+        )
         gws = genesys_ws.GenesysWS(self.genesys, "adapter-1", deps=genesys_deps)
         self._tasks.append(asyncio.create_task(gws.handle_connection()))
         await self.clock.sleep(0)
         return gws
+
+    async def start_concurrent_call(
+        self, call_label: str, *, connect=None
+    ) -> PeerCall:
+        """Starts an isolated peer call against the same harness server."""
+        self._require_entered()
+        if self._prev_hc is None:
+            raise RuntimeError(
+                "start_concurrent_call requires start_v2() to have run first."
+            )
+        peer_sock = FakeGenesysSocket()
+        self._peer_sockets.append(peer_sock)
+        deps = self._build_genesys_deps(connect=connect)
+        gws = genesys_ws.GenesysWS(peer_sock, call_label, deps=deps)
+        self._tasks.append(asyncio.create_task(gws.handle_connection()))
+        await self.clock.sleep(0)
+        return PeerCall(label=call_label, genesys=peer_sock, gws=gws)
 
     async def exchange(
         self, frame: dict[str, Any], *, until: str, step_s: float = 0.0
@@ -592,11 +626,17 @@ class AdapterTestHarness:
         if self.tracker is not None:
             await self.tracker.drain(1.0)
         self.clock.cancel_pending()
-        self.genesys.end()
+        self._end_genesys_sockets()
         await self._srv_stack.aclose()
         if self._prev_hc is not None:
             health.health_checker = self._prev_hc
             self._prev_hc = None
+
+    def _end_genesys_sockets(self) -> None:
+        self.genesys.end()
+        for peer in self._peer_sockets:
+            peer.end()
+        self._peer_sockets.clear()
 
     def _finalize_checks(self, check_faults: bool) -> None:
         if self._failed:
