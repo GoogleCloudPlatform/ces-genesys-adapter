@@ -29,6 +29,7 @@ from src import shutdown
 from tests.fakes import clock as fake_clock
 from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
+from tests.fakes.harness import verify_log_absent
 
 
 @pytest.fixture(name="log_capture")
@@ -302,3 +303,269 @@ async def test_coordinator_bounds_uncooperative_call_cancel_unwind(log_capture):
         expected=dict(level="WARNING", open_calls=1, connectivity_mode="ces"),
         logs=log_capture,
     )
+
+
+class _DeferredLoop:
+    """Loop proxy queuing `call_soon_threadsafe` callbacks to simulate lag."""
+
+    def __init__(self) -> None:
+        self._queued: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+
+    def call_soon_threadsafe(
+        self, callback: Callable[..., Any], *args: Any
+    ) -> None:
+        """Records `callback` without running it until `flush()`."""
+        self._queued.append((callback, args))
+
+    def flush(self) -> None:
+        """Runs queued callbacks in FIFO order on the live event loop."""
+        for callback, args in self._queued:
+            callback(*args)
+        self._queued.clear()
+
+
+class _GatedCancelClock:
+    """Clock wrapper pausing inside cancelled `sleep()` for unwind tests."""
+
+    def __init__(self, inner: fake_clock.FakeClock) -> None:
+        self._inner = inner
+        self.unwind_entered = asyncio.Event()
+        self.release_unwind = asyncio.Event()
+
+    def now(self) -> float:
+        """Returns virtual seconds from the wrapped clock."""
+        return self._inner.now()
+
+    async def sleep(self, delay_s: float) -> None:
+        """Pauses on cancellation until released, then re-raises cancel."""
+        try:
+            await self._inner.sleep(delay_s)
+        except asyncio.CancelledError:
+            self.unwind_entered.set()
+            await self.release_unwind.wait()
+            raise
+
+
+async def _boom_call() -> None:
+    raise RuntimeError("secret-shutdown-payload")
+
+
+async def _mark_sibling(clk: fake_clock.FakeClock, drained: list[bool]) -> None:
+    await clk.sleep(0.1)
+    drained.append(True)
+
+
+async def _record_cancel_at(
+    clk: fake_clock.FakeClock, times: list[float]
+) -> None:
+    try:
+        await clk.sleep(10.0)
+    except asyncio.CancelledError:
+        times.append(clk.now())
+        raise
+
+
+async def _cancellable_call(
+    clk: fake_clock.FakeClock,
+    unwind_gate: asyncio.Event,
+    cancelled_out: list[bool],
+) -> None:
+    try:
+        await clk.sleep(10.0)
+    except asyncio.CancelledError:
+        cancelled_out.append(True)
+        await unwind_gate.wait()
+        raise
+
+
+async def _drive_lagged_drain(
+    clk: fake_clock.FakeClock,
+    coord: shutdown.ShutdownCoordinator,
+    loop: _DeferredLoop,
+) -> shutdown.ShutdownSummary:
+    coord.on_signal(signal.SIGTERM)
+    await clk.advance(0.5)
+    loop.flush()
+    await _step(clk, 2, 2.0)
+    await clk.advance(0.0)
+    await _step(clk, 1, 4.5)
+    assert coord.drain_task is not None
+    return await asyncio.wait_for(coord.drain_task, timeout=1.0)
+
+
+async def _expect_cancelled(task: asyncio.Task[Any]) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1.0)
+
+
+async def _cancel_live_drain(
+    clk: fake_clock.FakeClock, coord: shutdown.ShutdownCoordinator
+) -> None:
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 2, 0.0)
+    task.cancel()
+    await _expect_cancelled(task)
+
+
+async def _release_gates_and_drain(
+    gates: tuple[asyncio.Event, ...],
+    tracker: detached_tasks.DetachedTaskTracker,
+) -> None:
+    for gate in gates:
+        gate.set()
+    await asyncio.wait_for(tracker.drain(1.0), timeout=1.0)
+
+
+async def _run_single_call_error(
+    cap: telemetry.LogCapture,
+) -> dict[str, Any]:
+    clk, drained = fake_clock.FakeClock(), []
+    calls = (
+        _FnCall(_boom_call),
+        _FnCall(lambda: _mark_sibling(clk, drained)),
+    )
+    coord, tracker, done = _make_coord(clk, _CoordOpts(calls=calls))
+    tracker.try_submit(clk.sleep(0.2), name="hangup_finish")
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 3, 0.1)
+    await _step(clk, 1, 0.2)
+    summary = await asyncio.wait_for(task, timeout=1.0)
+    err_ev = _event_fields(cap, "shutdown")
+    return dict(
+        open_calls=summary.open_calls_count,
+        failed=summary.failed_calls,
+        pending_detached=summary.pending_detached_tasks,
+        sibling_drained=bool(drained),
+        completed=done,
+        exc_type=err_ev.get("exc_type"),
+        err_level=err_ev.get("level"),
+        error_count=sum(1 for ev in cap.events if ev.level == "ERROR"),
+    )
+
+
+async def _run_hung_call_and_lag(
+    cap: telemetry.LogCapture,
+) -> dict[str, Any]:
+    clk, loop, cancelled_at = fake_clock.FakeClock(), _DeferredLoop(), []
+    call = _FnCall(lambda: _record_cancel_at(clk, cancelled_at))
+    coord, tracker, done = _make_coord(
+        clk, _CoordOpts(calls=(call,), loop=loop)
+    )
+    gate = asyncio.Event()
+    tracker.try_submit(gate.wait(), name="hangup_finish")
+    summary = await _drive_lagged_drain(clk, coord, loop)
+    await _release_gates_and_drain((gate,), tracker)
+    warn_ev = _event_fields(cap, "shutdown")
+    return dict(
+        cancelled_at=cancelled_at,
+        timed_out=summary.timed_out_calls,
+        pending_detached=summary.pending_detached_tasks,
+        elapsed_s=summary.elapsed_s,
+        completed=done,
+        timers=clk.pending_timers,
+        warn_timed_out=warn_ev.get("timed_out_calls"),
+        warn_level=warn_ev.get("level"),
+    )
+
+
+async def _run_external_cancel() -> dict[str, Any]:
+    clk, cancelled = fake_clock.FakeClock(), []
+    unwind_gate, detached_gate = asyncio.Event(), asyncio.Event()
+    call = _FnCall(lambda: _cancellable_call(clk, unwind_gate, cancelled))
+    coord, tracker, done = _make_coord(clk, _CoordOpts(calls=(call,)))
+    tracker.try_submit(detached_gate.wait(), name="hangup_finish")
+    await _cancel_live_drain(clk, coord)
+    out = dict(
+        call_cancelled=bool(cancelled),
+        parked=coord.orphaned_task_count,
+        completed=list(done),
+        timers=clk.pending_timers,
+        detached_active=tracker.active_count,
+    )
+    await _release_gates_and_drain((unwind_gate, detached_gate), tracker)
+    out["after_cleanup"] = coord.orphaned_task_count
+    return out
+
+
+async def _run_waiter_unwind_cancel() -> dict[str, Any]:
+    inner, call_gate = fake_clock.FakeClock(), asyncio.Event()
+    clk = _GatedCancelClock(inner)
+    coord, _, done = _make_coord(
+        clk, _CoordOpts(calls=(_FnCall(call_gate.wait),))
+    )
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await inner.advance(0.0)
+    call_gate.set()
+    await asyncio.wait_for(clk.unwind_entered.wait(), timeout=1.0)
+    task.cancel()
+    clk.release_unwind.set()
+    await _expect_cancelled(task)
+    return dict(
+        cancelled=task.cancelled(),
+        completed=done,
+        timers=inner.pending_timers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_isolates_single_call_error_and_completes_drain(
+    log_capture,
+):
+    """Failing call drain logs exc_type, drains siblings, calls exit handler."""
+    result = await _run_single_call_error(log_capture)
+    log_capture.verify_events(["instance_shutdown", "shutdown"])
+    want = dict(
+        open_calls=2,
+        failed=1,
+        pending_detached=0,
+        sibling_drained=True,
+        completed=[signal.SIGTERM],
+        exc_type="RuntimeError",
+        err_level="ERROR",
+        error_count=1,
+    )
+    verify_contract_terms(result, expected=want, logs=log_capture)
+    verify_log_absent(log_capture, text="secret-shutdown-payload")
+
+
+@pytest.mark.asyncio
+async def test_coordinator_caps_hung_call_and_drains_remaining_budget(
+    log_capture,
+):
+    """Hung call cancels at 2 s cap; detached drain gets remaining budget."""
+    result = await _run_hung_call_and_lag(log_capture)
+    log_capture.verify_events(["instance_shutdown", "shutdown"])
+    want = dict(
+        cancelled_at=[2.5],
+        timed_out=1,
+        pending_detached=1,
+        elapsed_s=7.0,
+        completed=[signal.SIGTERM],
+        timers=0,
+        warn_timed_out=1,
+        warn_level="WARNING",
+    )
+    verify_contract_terms(result, expected=want, logs=log_capture)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_external_cancel_cleans_up_without_exit():
+    """Cancelling drain cancels call tasks, leaves exit handler uncalled."""
+    result = await _run_external_cancel()
+    want = dict(
+        call_cancelled=True,
+        parked=1,
+        after_cleanup=0,
+        completed=[],
+        timers=0,
+        detached_active=1,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_cancel_during_waiter_unwind_propagates():
+    """Cancel arriving during waiter cleanup propagates without exit handler."""
+    result = await _run_waiter_unwind_cancel()
+    want = dict(cancelled=True, completed=[], timers=0)
+    verify_contract_terms(result, expected=want)
