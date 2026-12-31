@@ -18,6 +18,7 @@
 
 import asyncio
 from collections.abc import Callable
+import json
 from typing import Any
 
 import pytest
@@ -531,13 +532,12 @@ def _make_jitter_recorder(pending: list[float]) -> Callable[[float], float]:
     return _record_jitter
 
 
-async def _run_goaway_rollover(h, *, connect):
-    pending: list[float] = []
+async def _start_and_goaway(h, *, connect, jitter):
     deps = ces_websocket.CesBackendDeps(
         connect=connect,
         auth_client=ces_server.FakeCesAuthClient(),
         clock=h.clock,
-        jitter=_make_jitter_recorder(pending),
+        jitter=jitter,
     )
     be = ces_websocket.CesWebSocketBackend(
         lambda t, d=None: {"log_type": t, **(d or {})},
@@ -548,7 +548,16 @@ async def _run_goaway_rollover(h, *, connect):
     await be.open(deadline=h.clock.now() + 3.0)
     await asyncio.wait_for(be.receive(), 2.0)
     await h.trigger_goaway(0)
-    goaway = await asyncio.wait_for(be.receive(), 2.0)
+    return be, await asyncio.wait_for(be.receive(), 2.0)
+
+
+async def _run_goaway_rollover(h, *, connect, delay_before_s: float = 0.0):
+    pending: list[float] = []
+    be, goaway = await _start_and_goaway(
+        h, connect=connect, jitter=_make_jitter_recorder(pending)
+    )
+    if delay_before_s:
+        await h.clock.advance(delay_before_s)
     task = asyncio.create_task(be.rollover())
     await _drive_backoff(task, h.clock, pending)
     return be, goaway, task
@@ -665,5 +674,399 @@ async def test_rollover_sends_config_only_and_honors_trigger_goaway():
         "elapsed_ms": 250,
         "records": [("WARNING", "retrying", "1006", "goaway", 1, None)],
         "task_err": None,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _confirm_script(*, repl_frame: dict[str, Any] | None):
+    async def script(idx: int, ces: ces_server.FakeCesConnection):
+        await ces.wait_for(lambda m: "config" in m)
+        if idx == 0:
+            await ces.send_audio(160)
+        elif repl_frame is not None:
+            await ces.send(repl_frame)
+        await ces.closed.wait()
+
+    return script
+
+
+async def _send_live_pair(be, conn):
+    await be.send_audio(b"\x01" * 160)
+    await be.send_dtmf("5")
+    await conn.wait_for(lambda m: m.get("realtimeInput", {}).get("dtmf") == "5")
+    return [list(m["realtimeInput"])[0] for m in conn.received[1:]]
+
+
+async def _run_goaway_confirm_and_retire():
+    frame = {"sessionOutput": {"audio": "f38="}}
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(script=_confirm_script(repl_frame=frame))
+    ) as h:
+        async with h.ces_server:
+            be, _, _ = await _run_goaway_rollover(h, connect=websockets.connect)
+            ev = await asyncio.wait_for(be.receive(), 2.0)
+            await asyncio.wait_for(
+                h.ces_server.connections[0].closed.wait(), 2.0
+            )
+            c1 = h.ces_server.connections[1]
+            sent_kinds = await _send_live_pair(be, c1)
+            out = {
+                "ev_type": type(ev).__name__,
+                "old_closed": h.ces_server.connections[0].closed.is_set(),
+                "open_sockets": h.ces_server.open_socket_count,
+                "repl_cfg_keys": sorted(c1.received[0].keys()),
+                "sent_kinds": sent_kinds,
+                "records": _rollover_logs(h.logs),
+            }
+            await be.abort()
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_goaway_rollover_config_only_and_closes_old_socket():
+    """First server frame confirms replacement, retires old, routes live."""
+    out, logs = await asyncio.wait_for(_run_goaway_confirm_and_retire(), 5.0)
+    want = {
+        "ev_type": "AudioOut",
+        "old_closed": True,
+        "open_sockets": 1,
+        "repl_cfg_keys": ["config"],
+        "sent_kinds": ["audio", "dtmf"],
+        "records": [("INFO", "confirmed", "OK", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_quiet_window_confirm():
+    cfg = harness.HarnessConfig(script=_confirm_script(repl_frame=None))
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            be, _, _ = await _run_goaway_rollover(h, connect=websockets.connect)
+            await h.clock.advance(1.99)
+            before = (
+                be._pending is not None,
+                h.ces_server.connections[0].closed.is_set(),
+                len(_rollover_logs(h.logs)),
+            )
+            await h.clock.advance(0.01)
+            await asyncio.wait_for(
+                h.ces_server.connections[0].closed.wait(), 2.0
+            )
+            out = {
+                "before_2s": before,
+                "pending_after": be._pending is None,
+                "old_closed": h.ces_server.connections[0].closed.is_set(),
+                "records": _rollover_logs(h.logs),
+            }
+            await be.abort()
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_confirms_by_2s_quiet_window_when_no_frame_arrives():
+    """Silent replacement stays unconfirmed at 1.99 s and confirms at 2.0 s."""
+    out, logs = await asyncio.wait_for(_run_quiet_window_confirm(), 5.0)
+    want = {
+        "before_2s": (True, False, 0),
+        "pending_after": True,
+        "old_closed": True,
+        "records": [("INFO", "confirmed", "OK", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_attempt4_near_5s_confirm():
+    dial, _ = _closing_dialer(close_on={2, 3, 4})
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(
+            script=_rollover_script(close_idx={1, 2, 3}, code=1006, reason="")
+        )
+    ) as h:
+        async with h.ces_server:
+            be, _, task = await _run_goaway_rollover(
+                h, connect=dial, delay_before_s=3.15
+            )
+            await task
+            start_ms = int(h.clock.now() * 1000)
+            await h.clock.advance(2.0)
+            await asyncio.wait_for(
+                h.ces_server.connections[0].closed.wait(), 2.0
+            )
+            out = {
+                "start_ms": start_ms,
+                "end_ms": int(h.clock.now() * 1000),
+                "connected": be.is_connected(),
+                "old_closed": h.ces_server.connections[0].closed.is_set(),
+                "last_rec": _rollover_logs(h.logs)[-1],
+            }
+            await be.abort()
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_last_rollover_attempt_near_5s_confirms_by_quiet_after_5s():
+    """Attempt 4 started at 4.9 s still confirms at 6.9 s via quiet window."""
+    out, logs = await asyncio.wait_for(_run_attempt4_near_5s_confirm(), 5.0)
+    want = {
+        "start_ms": 4900,
+        "end_ms": 6900,
+        "connected": True,
+        "old_closed": True,
+        "last_rec": ("INFO", "confirmed", "OK", "goaway", 4, None),
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _chained_goaway_script():
+    async def script(idx: int, ces: ces_server.FakeCesConnection):
+        await ces.wait_for(lambda m: "config" in m)
+        if idx in (0, 2):
+            await ces.send_audio(160)
+        elif idx == 1:
+            await ces.send({"goAway": {}})
+        await ces.closed.wait()
+
+    return script
+
+
+async def _run_goaway_on_unconfirmed_replacement():
+    async with harness.AdapterTestHarness.ces_default(
+        harness.HarnessConfig(script=_chained_goaway_script())
+    ) as h:
+        async with h.ces_server:
+            be, _, _ = await _run_goaway_rollover(h, connect=websockets.connect)
+            ev1 = await asyncio.wait_for(be.receive(), 2.0)
+            await asyncio.wait_for(
+                h.ces_server.connections[0].closed.wait(), 2.0
+            )
+            await be.rollover()
+            ev2 = await asyncio.wait_for(be.receive(), 2.0)
+            await asyncio.wait_for(
+                h.ces_server.connections[1].closed.wait(), 2.0
+            )
+            out = {
+                "ev1_outcome": getattr(ev1, "outcome", None),
+                "ev2_type": type(ev2).__name__,
+                "c0_closed": h.ces_server.connections[0].closed.is_set(),
+                "c1_closed": h.ces_server.connections[1].closed.is_set(),
+                "open_sockets": h.ces_server.open_socket_count,
+                "records": _rollover_logs(h.logs),
+            }
+            await be.abort()
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+async def test_goaway_on_unconfirmed_replacement_confirms_and_rolls():
+    """Immediate goAway on replacement confirms attempt 1 and rolls cleanly."""
+    out, logs = await asyncio.wait_for(
+        _run_goaway_on_unconfirmed_replacement(), 5.0
+    )
+    want = {
+        "ev1_outcome": base.Outcome.ROLLOVER,
+        "ev2_type": "AudioOut",
+        "c0_closed": True,
+        "c1_closed": True,
+        "open_sockets": 1,
+        "records": [
+            ("INFO", "confirmed", "OK", "goaway", 1, None),
+            ("INFO", "confirmed", "OK", "goaway", 1, None),
+        ],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_post_rollover_pending_close(*, code: int, reason: str):
+    cfg = harness.HarnessConfig(script=_confirm_script(repl_frame=None))
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            be, _, _ = await _run_goaway_rollover(h, connect=websockets.connect)
+            await _close_ces(
+                h.ces_server.connections[1], code=code, reason=reason
+            )
+            ev = await asyncio.wait_for(be.receive(), 2.0)
+            out = {
+                "outcome": getattr(ev, "outcome", None),
+                "code": getattr(ev, "code", None),
+                "old_open": not h.ces_server.connections[0].closed.is_set(),
+                "records": _rollover_logs(h.logs),
+            }
+            await be.abort()
+        return out, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,reason,expected",
+    [
+        (
+            1011,
+            "UNAVAILABLE",
+            (
+                base.Outcome.RESTART,
+                ("WARNING", "retrying", "1011", "goaway", 1, None),
+            ),
+        ),
+        (
+            1008,
+            "policy",
+            (
+                base.Outcome.FATAL,
+                ("INFO", "failed", "1008", "goaway", 1, None),
+            ),
+        ),
+    ],
+)
+async def test_post_rollover_pending_close_routes_retry_or_fatal(
+    code, reason, expected
+):
+    """Unconfirmed replacement close after rollover emits RESTART or FATAL."""
+    out, logs = await asyncio.wait_for(
+        _run_post_rollover_pending_close(code=code, reason=reason), 5.0
+    )
+    want = {
+        "outcome": expected[0],
+        "code": str(code),
+        "old_open": True,
+        "records": [expected[1]],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _err_log_tuples(
+    logs: telemetry.LogCapture, *, secret: str
+) -> list[tuple[str, Any, bool]]:
+    return [
+        (
+            e.level,
+            e.record.get("exc_type"),
+            secret in json.dumps(dict(e.record)),
+        )
+        for e in logs.events
+        if e.log_type == "ces_rollover_error"
+    ]
+
+
+def _failing_jitter(secret: str) -> Callable[[float], float]:
+    def _raise(unused_cap: float) -> float:
+        raise RuntimeError(secret)
+
+    return _raise
+
+
+async def _run_unexpected_jitter_error(*, secret: str):
+    dial, _ = _closing_dialer(close_on={2})
+    cfg = harness.HarnessConfig(
+        script=_rollover_script(close_idx={1}, code=1006, reason="")
+    )
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            be, _ = await _start_and_goaway(
+                h, connect=dial, jitter=_failing_jitter(secret)
+            )
+            task = asyncio.create_task(be.rollover())
+            await asyncio.wait({task}, timeout=2.0)
+            err, pending_none = task.exception(), be._pending is None
+            await be.abort()
+        return {
+            "exc_type": type(err).__name__,
+            "retryable": getattr(err, "retryable", None),
+            "pending_none": pending_none,
+            "records": _rollover_logs(h.logs),
+            "err_logs": _err_log_tuples(h.logs, secret=secret),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_unexpected_jitter_error_logs_internal_and_aborts():
+    """Unexpected error from jitter logs exc_type only, INTERNAL, no pending."""
+    out, logs = await asyncio.wait_for(
+        _run_unexpected_jitter_error(secret="secret-4155550123"), 5.0
+    )
+    want = {
+        "exc_type": "BackendOpenError",
+        "retryable": False,
+        "pending_none": True,
+        "records": [
+            ("WARNING", "retrying", "1006", "goaway", 1, None),
+            ("INFO", "failed", "INTERNAL", "goaway", 1, None),
+        ],
+        "err_logs": [("ERROR", "RuntimeError", False)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _advance_until_done(task: asyncio.Task[Any], clk, step: float):
+    for _ in range(500):
+        if task.done():
+            return
+        await clk.advance(step)
+    raise TimeoutError("Task did not finish within virtual clock budget")
+
+
+def _gated_second_dialer():
+    count, started, gate = [0], asyncio.Event(), asyncio.Event()
+
+    async def dial(uri: str, **kw: Any):
+        count[0] += 1
+        if count[0] == 2:
+            started.set()
+            await gate.wait()
+        return await websockets.connect(uri, **kw)
+
+    return dial, count, started, gate
+
+
+async def _drive_gated_race(h, be, opts):
+    teardown, started, gate = opts
+    task = asyncio.create_task(be.rollover())
+    await asyncio.wait_for(started.wait(), 2.0)
+    td = asyncio.create_task(
+        be.finish() if teardown == "finish" else be.abort()
+    )
+    await _advance_until_done(td, h.clock, 0.05)
+    await td
+    gate.set()
+    await _advance_until_done(task, h.clock, 0.05)
+    await asyncio.wait_for(
+        asyncio.gather(*(c.closed.wait() for c in h.ces_server.connections)),
+        2.0,
+    )
+    return task.exception()
+
+
+async def _run_teardown_racing_gated_dial(*, teardown: str):
+    dial, count, started, gate = _gated_second_dialer()
+    cfg = harness.HarnessConfig(
+        script=_rollover_script(close_idx=set(), code=1006, reason="")
+    )
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        async with h.ces_server:
+            be, _ = await _start_and_goaway(h, connect=dial, jitter=None)
+            err = await _drive_gated_race(h, be, (teardown, started, gate))
+            return {
+                "exc_type": type(err).__name__,
+                "dials": count[0],
+                "records": _rollover_logs(h.logs),
+                "open_sockets": h.ces_server.open_socket_count,
+                "pending_none": be._pending is None,
+            }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["finish", "abort"])
+async def test_finish_or_abort_racing_gated_dial_logs_cancelled_no_socket(
+    teardown,
+):
+    """finish/abort racing gated replacement dial logs cancelled, 0 sockets."""
+    out, logs = await asyncio.wait_for(
+        _run_teardown_racing_gated_dial(teardown=teardown), 8.0
+    )
+    want = {
+        "exc_type": "BackendOpenError",
+        "dials": 2,
+        "records": [("INFO", "cancelled", "CANCELLED", "goaway", 1, None)],
+        "open_sockets": 0,
+        "pending_none": True,
     }
     harness.verify_contract_terms(out, expected=want, logs=logs)
