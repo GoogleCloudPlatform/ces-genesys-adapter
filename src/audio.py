@@ -14,8 +14,11 @@
 
 """PCMU audio constants, bounded ordered input buffer, and paced replay."""
 
+import asyncio
 from collections import deque
+from collections.abc import Awaitable, Callable, Iterable
 import dataclasses
+import time
 from typing import Literal
 
 SAMPLE_RATE_HZ = 8000
@@ -234,3 +237,74 @@ class OrderedInputBuffer:
         self._items.clear()
         self._buffered_bytes = 0
         self._dropped_bytes = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class ReplayConfig:
+    """Clock and pacing settings for `pace_replay`.
+
+    Invariants:
+      - `pace_factor > 0`.
+    """
+
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    pace_factor: float = FLUSH_PACE_FACTOR
+
+    def __post_init__(self) -> None:
+        """Enforces positive `pace_factor`; raises `ValueError`."""
+        if self.pace_factor <= 0:
+            raise ValueError("pace_factor must be positive")
+
+
+@dataclasses.dataclass
+class _ReplayTracker:
+    """Private pacing cursor across a single `pace_replay` invocation."""
+
+    origin: float
+    config: ReplayConfig
+    sent_bytes: int = 0
+
+
+async def _replay_audio_bytes(
+    data: bytes,
+    send_audio: Callable[[bytes], Awaitable[None]],
+    tracker: _ReplayTracker,
+) -> None:
+    """Sends `data` in <= `FLUSH_CHUNK_BYTES` chunks paced by `tracker`."""
+    rate = SAMPLE_RATE_HZ * tracker.config.pace_factor
+    for offset in range(0, len(data), FLUSH_CHUNK_BYTES):
+        chunk = data[offset : offset + FLUSH_CHUNK_BYTES]
+        await send_audio(chunk)
+        tracker.sent_bytes += len(chunk)
+        now = tracker.config.clock()
+        # A late send moves the pacing origin, so later chunks don't burst.
+        tracker.origin = max(tracker.origin, now - tracker.sent_bytes / rate)
+        delay = tracker.origin + tracker.sent_bytes / rate - now
+        if delay > 0:
+            await tracker.config.sleep(delay)
+
+
+async def pace_replay(
+    items: Iterable[InputItem],
+    send_audio: Callable[[bytes], Awaitable[None]],
+    send_dtmf: Callable[[str], Awaitable[None]],
+    *,
+    config: ReplayConfig | None = None,
+) -> int:
+    """Replays items in <= 100 ms chunks at `config.pace_factor`x; returns B.
+
+    Contract: in=items, send_audio, send_dtmf, config; out=sent audio bytes;
+    state=none; effects=send_audio/send_dtmf/config.sleep calls in order;
+    idempotency=non-idemp; errors=propagates sender errors and CancelledError.
+    """
+    cfg = config or ReplayConfig()
+    tracker = _ReplayTracker(origin=cfg.clock(), config=cfg)
+    for item in items:
+        if item.kind == "dtmf":
+            assert isinstance(item.data, str)
+            await send_dtmf(item.data)
+        else:
+            assert isinstance(item.data, bytes)
+            await _replay_audio_bytes(item.data, send_audio, tracker)
+    return tracker.sent_bytes
