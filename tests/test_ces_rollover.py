@@ -1781,3 +1781,367 @@ async def test_replacement_reader_error_during_window_logs_one_failed():
         "records": [("INFO", "failed", "1006", "goaway", 1, None)],
     }
     harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _replay_close_step(
+    idx: int,
+    ces: ces_server.FakeCesConnection,
+    spec: tuple[set[int], tuple[int, str], int],
+):
+    close_idx, (code, reason), confirm_idx = spec
+    await ces.wait_for(lambda m: "config" in m)
+    if idx in close_idx:
+        await ces.wait_for(lambda m: "realtimeInput" in m)
+        await _close_ces(ces, code=code, reason=reason)
+        return
+    if idx == confirm_idx:
+        await ces.wait_for(lambda m: "dtmf" in m.get("realtimeInput", {}))
+    if idx in (0, confirm_idx):
+        await ces.send_audio(160)
+    await ces.closed.wait()
+
+
+def _replay_close_script(
+    *, close_idx: set[int], close_spec: tuple[int, str], confirm_idx: int
+):
+    spec = (close_idx, close_spec, confirm_idx)
+    return lambda idx, ces: _replay_close_step(idx, ces, spec)
+
+
+async def _run_quota_retry_replays_then_confirms():
+    script = _replay_close_script(
+        close_idx={1, 2},
+        close_spec=(1011, "RESOURCE_EXHAUSTED"),
+        confirm_idx=3,
+    )
+    async with _goaway_session(script) as (h, be, pending):
+        await be.send_audio(b"\x11" * 160)
+        await be.send_dtmf("7")
+        await _drive_rollover(be, h.clock, pending)
+        old_before_confirm = not h.ces_server.connections[0].closed.is_set()
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        await asyncio.wait_for(h.ces_server.connections[0].closed.wait(), 2.0)
+        c3 = h.ces_server.connections[3]
+        recs = _rollover_logs(h.logs)
+        return {
+            "ev": type(ev).__name__,
+            "old_before": old_before_confirm,
+            "open_after": h.ces_server.open_socket_count,
+            "c3_in": _input_items(c3.received[1:]),
+            "records": [r[:5] for r in recs],
+            "gap_ok": isinstance(recs[-1][5], int) and recs[-1][5] >= 0,
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_quota_1011_retries_and_replays_kept_in_order():
+    """Quota 1011 on attempts 1-2 retries, then replays kept input on 3."""
+    out, logs = await asyncio.wait_for(
+        _run_quota_retry_replays_then_confirms(), 5.0
+    )
+    want = {
+        "ev": "AudioOut",
+        "old_before": True,
+        "open_after": 1,
+        "c3_in": [("audio", b"\x11" * 160), ("dtmf", "7")],
+        "records": [
+            ("WARNING", "retrying", "1011", "goaway", 1),
+            ("WARNING", "retrying", "1011", "goaway", 2),
+            ("INFO", "confirmed", "OK", "goaway", 3),
+        ],
+        "gap_ok": True,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_non_retryable_fail_fast(*, code: int, reason: str):
+    dial, count = _closing_dialer(close_on={2})
+    script = _rollover_script(close_idx={1}, code=code, reason=reason)
+    async with _goaway_session(script, connect=dial) as (h, be, _):
+        await be.send_audio(b"\x04" * 160)
+        with pytest.raises(base.BackendOpenError) as exc_info:
+            await be.rollover()
+        err = exc_info.value
+        return {
+            "connects": count[0],
+            "retryable": err.retryable,
+            "code": err.code,
+            "kept": be._kept_input.buffered_bytes,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,reason", [(1011, "INTERNAL_ERROR"), (1008, "policy")]
+)
+async def test_rollover_non_retryable_close_fails_fast_without_retry(
+    code, reason
+):
+    """Unmatched 1011 and 1008 fail fast on attempt 1 and clear kept input."""
+    out, logs = await asyncio.wait_for(
+        _run_non_retryable_fail_fast(code=code, reason=reason), 5.0
+    )
+    want = {
+        "connects": 2,
+        "retryable": False,
+        "code": str(code),
+        "kept": 0,
+        "records": [("INFO", "failed", str(code), "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+class _RotatingAuth(ces_server.FakeCesAuthClient):
+
+    async def get_token(self) -> str:
+        self.token_calls += 1
+        return f"tok-{self.token_calls}"
+
+
+async def _run_token_and_config_only_rollover():
+    seen: list[str] = []
+
+    async def dial(uri: str, **kw: Any):
+        seen.append(kw["additional_headers"]["Authorization"])
+        return await websockets.connect(uri, **kw)
+
+    async with _goaway_session(
+        _confirm_script(repl_frame=None), connect=dial, auth=_RotatingAuth()
+    ) as (h, be, pending):
+        await be.send_audio(b"\x05" * 160)
+        await _drive_rollover(be, h.clock, pending)
+        c1 = h.ces_server.connections[1]
+        await c1.wait_for(lambda m: "realtimeInput" in m)
+        cfg = c1.received[0].get("config", {})
+        return {
+            "auths": seen,
+            "same_session": cfg.get("session") == be.ces_session_id,
+            "has_history": "historicalContexts" in cfg,
+            "ri_keys": [list(m["realtimeInput"])[0] for m in c1.received[1:]],
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_never_replays_vars_kickstart_or_history():
+    """Replacement sends config-only bound to original session without vars."""
+    out, logs = await asyncio.wait_for(
+        _run_token_and_config_only_rollover(), 5.0
+    )
+    want = {"same_session": True, "has_history": False, "ri_keys": ["audio"]}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+@pytest.mark.asyncio
+async def test_rollover_fetches_fresh_bearer_token_each_attempt():
+    """Rollover calls auth_client.get_token() freshly instead of reusing old."""
+    out, logs = await asyncio.wait_for(
+        _run_token_and_config_only_rollover(), 5.0
+    )
+    want = {"auths": ["Bearer tok-1", "Bearer tok-2"]}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+def _drain_queued_errors(be) -> list[base.Outcome]:
+    outcomes: list[base.Outcome] = []
+    while not be._receive_queue.empty():
+        ev = be._receive_queue.get_nowait()
+        if isinstance(ev, base.BackendError):
+            outcomes.append(ev.outcome)
+    return outcomes
+
+
+async def _run_close_mid_kept_replay(case: tuple[int, str, bool]):
+    code, reason, retryable = case
+    script = _replay_close_script(
+        close_idx={1}, close_spec=(code, reason), confirm_idx=2
+    )
+    async with _goaway_session(script) as (h, be, pending):
+        await be.send_audio(b"\x22" * 1600)
+        await be.send_dtmf("8")
+        task = await _drive_rollover(be, h.clock, pending)
+        err = task.exception()
+        queued = _drain_queued_errors(be)
+        if retryable:
+            await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "exc": type(err).__name__ if err else None,
+            "code": getattr(err, "code", None),
+            "queued": queued,
+            "records": [r[:5] for r in _rollover_logs(h.logs)],
+        }, h.logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,want",
+    [
+        (
+            (1006, "", True),
+            {
+                "exc": None,
+                "code": None,
+                "queued": [],
+                "records": [
+                    ("WARNING", "retrying", "1006", "goaway", 1),
+                    ("INFO", "confirmed", "OK", "goaway", 2),
+                ],
+            },
+        ),
+        (
+            (1011, "UNAVAILABLE", True),
+            {
+                "exc": None,
+                "code": None,
+                "queued": [],
+                "records": [
+                    ("WARNING", "retrying", "1011", "goaway", 1),
+                    ("INFO", "confirmed", "OK", "goaway", 2),
+                ],
+            },
+        ),
+        (
+            (1008, "policy", False),
+            {
+                "exc": "BackendOpenError",
+                "code": "1008",
+                "queued": [],
+                "records": [("INFO", "failed", "1008", "goaway", 1)],
+            },
+        ),
+    ],
+)
+async def test_close_during_kept_replay_retries_or_fails_no_dups(case, want):
+    """Mid-replay close retries or fails inside rollover without dup events."""
+    out, logs = await asyncio.wait_for(_run_close_mid_kept_replay(case), 5.0)
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_jitter_past_5s_exhausts():
+    dial, count = _closing_dialer(close_on={2})
+    script = _rollover_script(
+        close_idx={1}, code=1011, reason="RESOURCE_EXHAUSTED"
+    )
+    async with _goaway_session(script, connect=dial) as (h, be, _):
+        await h.clock.advance(4.8)
+        with pytest.raises(base.BackendOpenError) as exc_info:
+            await be.rollover()
+        err = exc_info.value
+        return {
+            "connects": count[0],
+            "elapsed_ms": int(h.clock.now() * 1000),
+            "code": err.code,
+            "sys_error": err.sys_error,
+            "avail": err.is_availability_error,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_rollover_jitter_past_5s_exhausts_preserving_last_failure():
+    """Jitter pushing past 5 s exhausts immediately preserving last failure."""
+    out, logs = await asyncio.wait_for(_run_jitter_past_5s_exhausts(), 5.0)
+    want = {
+        "connects": 2,
+        "elapsed_ms": 4800,
+        "code": "1011",
+        "sys_error": _QUOTA,
+        "avail": False,
+        "records": [
+            ("WARNING", "retrying", "1011", "goaway", 1, None),
+            ("INFO", "exhausted", "1011", "goaway", 1, None),
+        ],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_old_1006_in_window_no_goaway():
+    async with _open_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        pending,
+    ):
+        await _drive_rollover(be, h.clock, pending)
+        await _close_ces(h.ces_server.connections[0], code=1006, reason="")
+        await h.wait_until(lambda: be._active is None)
+        return {
+            "qsize": be._receive_queue.qsize(),
+            "abrupt_used": be._flags.abrupt_resumes_used,
+            "raw_codes": [
+                e.record.get("code")
+                for e in h.logs.events
+                if e.log_type == "ces_close_raw"
+            ],
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_old_socket_1006_in_open_window_without_goaway_silences_error():
+    """Old-socket 1006 during an active window without goAway emits no error."""
+    out, logs = await asyncio.wait_for(_run_old_1006_in_window_no_goaway(), 5.0)
+    want = {"qsize": 0, "abrupt_used": 0, "raw_codes": [1006]}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_old_output_in_window_keeps_abrupt_counter():
+    async with _open_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        pending,
+    ):
+        await _close_ces(h.ces_server.connections[0], code=1006, reason="")
+        await asyncio.wait_for(be.receive(), 2.0)
+        await _drive_rollover(be, h.clock, pending)
+        await h.clock.advance(2.0)
+        await h.trigger_goaway(1)
+        await asyncio.wait_for(be.receive(), 2.0)
+        await h.ces_server.connections[1].send_audio(160)
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "ev_type": type(ev).__name__,
+            "abrupt_used": be._flags.abrupt_resumes_used,
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_old_socket_output_in_open_window_keeps_abrupt_resumes_used():
+    """Old-socket output during a rollover window does not reset resume cap."""
+    out, logs = await asyncio.wait_for(
+        _run_old_output_in_window_keeps_abrupt_counter(), 5.0
+    )
+    want = {"ev_type": "AudioOut", "abrupt_used": 1}
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+
+
+async def _run_pending_close_after_5s_deadline():
+    async with _goaway_session(_confirm_script(repl_frame=None)) as (
+        h,
+        be,
+        pending,
+    ):
+        await h.clock.advance(4.0)
+        await _drive_rollover(be, h.clock, pending)
+        await h.clock.advance(1.1)
+        await _close_ces(
+            h.ces_server.connections[1], code=1011, reason="UNAVAILABLE"
+        )
+        ev = await asyncio.wait_for(be.receive(), 2.0)
+        return {
+            "outcome": ev.outcome,
+            "code": ev.code,
+            "records": _rollover_logs(h.logs),
+        }, h.logs
+
+
+@pytest.mark.asyncio
+async def test_pending_close_after_5s_deadline_exhausts_with_attempts_left():
+    """Pending close at +5.1 s with attempts left emits exhausted and FATAL."""
+    out, logs = await asyncio.wait_for(
+        _run_pending_close_after_5s_deadline(), 5.0
+    )
+    want = {
+        "outcome": base.Outcome.FATAL,
+        "code": "1011",
+        "records": [("INFO", "exhausted", "1011", "goaway", 1, None)],
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)

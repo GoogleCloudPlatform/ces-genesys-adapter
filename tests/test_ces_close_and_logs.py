@@ -1413,3 +1413,100 @@ async def test_audiohook_outbound_frames_conform_to_wire_contract():
     """FakeGenesysSocket accepts valid wire frames and rejects violations."""
     out = _check_outbound_wire_contract()
     harness.verify_contract_terms(out, expected=dict(valid_ok=5, rejected=4))
+
+
+class _CanaryAuth(ces_server.FakeCesAuthClient):
+
+    def __init__(self, token: str):
+        super().__init__()
+        self._token = token
+
+    async def get_token(self) -> str:
+        self.token_calls += 1
+        return self._token
+
+
+async def _run_rollover_401(h, connect, token: str) -> dict[str, Any]:
+    deps = ces_websocket.CesBackendDeps(
+        connect=connect, auth_client=_CanaryAuth(token), clock=h.clock
+    )
+    be = ces_websocket.CesWebSocketBackend(
+        _extra,
+        "wss://ces.googleapis.com/ws/BidiRunSession/locations/",
+        deps=deps,
+    )
+    be.prepare(
+        base.SessionStart(
+            session_id="s401", input_variables={"_deployment_id": _DEPLOY}
+        )
+    )
+    be._flags.v2_started = True
+    with pytest.raises(base.BackendOpenError) as exc_info:
+        await be.rollover()
+    rec = next(
+        e.record for e in h.logs.events if e.log_type == "ces_goaway_rollover"
+    )
+    return {
+        "roll_code": exc_info.value.code,
+        "roll_retryable": exc_info.value.retryable,
+        "roll_outcome": rec["outcome"],
+        "roll_status": rec["status"],
+    }
+
+
+_TOKEN_401 = "expired-bearer-canary-999"
+
+
+async def _run_expired_401(monkeypatch, *, unredacted: bool, secret: bool):
+    if unredacted:
+        cfg = dataclasses.replace(settings.settings, log_unredacted_data=True)
+        monkeypatch.setattr(settings, "settings", cfg)
+        monkeypatch.setattr(redaction, "settings", cfg)
+    if secret:
+        monkeypatch.setenv(
+            "CES_TOKEN_SECRET", "projects/p/secrets/s/versions/1"
+        )
+    connect, calls = _status_connect(401)
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2(connect=connect)
+        await h.exchange(harness.open_frame(), until="disconnect")
+        await h.wait_until(
+            lambda: any(e.log_type == "call_end" for e in h.logs.events)
+        )
+        setup_out = {**h.call_outcome(), "setup_calls": calls[0]}
+        roll_out = await _run_rollover_401(h, connect, _TOKEN_401)
+        return (
+            {
+                "setup_cause": setup_out["end_cause"],
+                "setup_code": setup_out["end_code"],
+                "setup_calls": setup_out["setup_calls"],
+                **roll_out,
+            },
+            h.logs,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unredacted,secret",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_expired_bearer_token_on_setup_and_rollover_fails_closed(
+    monkeypatch, unredacted, secret
+):
+    """HTTP 401 fails fast on setup and rollover without leaking token."""
+    out, logs = await asyncio.wait_for(
+        _run_expired_401(monkeypatch, unredacted=unredacted, secret=secret),
+        5.0,
+    )
+    want = {
+        "setup_cause": "setup_error",
+        "setup_code": "http_401",
+        "setup_calls": 1,
+        "roll_code": "http_401",
+        "roll_retryable": False,
+        "roll_outcome": "failed",
+        "roll_status": "http_401",
+    }
+    harness.verify_contract_terms(out, expected=want, logs=logs)
+    harness.verify_log_absent(logs, text=_TOKEN_401)
