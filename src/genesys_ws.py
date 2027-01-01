@@ -933,8 +933,8 @@ class GenesysWS:
         reason: str = "completed",
         info: str | None = None,
         output_variables: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Sends AudioHook `disconnect`; closes legacy calls before sending.
+    ) -> bool:
+        """Sends AudioHook `disconnect`; returns True if written to socket.
 
         Args:
           reason: AudioHook disconnect reason (`completed`, `error`, etc.).
@@ -946,7 +946,7 @@ class GenesysWS:
                 "Disconnect already in progress, skipping duplicate call",
                 extra=self._log_extra("genesys_disconnect_duplicate"),
             )
-            return
+            return False
         self.disconnect_initiated = True
         logger.info(
             "Preparing to send disconnect",
@@ -973,9 +973,10 @@ class GenesysWS:
                 {"disconnect_message": redaction.redact(msg)},
             ),
         )
-        await self.send_message(msg)
-        if self._is_v2_mode():
+        sent = await self.send_message(msg)
+        if self._is_v2_mode() and sent:
             self._schedule_timed_close(TIMED_CLOSE_NORMAL_S)
+        return sent
 
     def get_next_server_sequence_number(self) -> int:
         """Increments and returns the server sequence number."""

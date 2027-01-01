@@ -26,6 +26,7 @@ from websockets import protocol
 _INBOUND = {"duplicate_open": '{"version":"2","type":"open","seq":2}'}
 _PEER_MODES = {
     "drop_during_open": frozenset({"before_effect", "after_effect"}),
+    "drop_during_disconnect": frozenset({"before_effect", "after_effect"}),
     "duplicate_open": frozenset({"after_effect"}),
 }
 _REPLY_KEYS = frozenset({"clientseq", "id", "seq", "type", "version"})
@@ -103,7 +104,10 @@ class FakeGenesysSocket:
     ) -> None:
         t = self._validate_text(data)
         self.send_timeouts.append((t or "audio", timeout_s))
-        f = self._pop(lambda x: x.kind == "drop_during_open" and t == "opened")
+        f = self._pop(
+            lambda x: (x.kind == "drop_during_open" and t == "opened")
+            or (x.kind == "drop_during_disconnect" and t == "disconnect")
+        )
         if f:
             if f.mode == "after_effect":
                 self._append_if_open(data)
