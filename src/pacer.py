@@ -31,6 +31,7 @@ import time
 from typing import Any
 
 import websockets
+import websockets.exceptions
 
 from src import audio
 from src.backends import base
@@ -45,6 +46,12 @@ PRIME_BYTES = PRIME_MS * SAMPLE_RATE_HZ // 1000
 MIN_FRAME_BYTES = 160  # 20 ms; smaller sends are deferred.
 _QUEUE_GET_TIMEOUT_S = 0.05
 _IDLE_SLEEP_S = 0.01
+
+
+def _caller_cancelled() -> bool:
+    """Returns True when the awaiting task itself is being cancelled."""
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
 
 
 class OutboundPacer:
@@ -225,7 +232,8 @@ class OutboundPacer:
         try:
             await self._task
         except asyncio.CancelledError:
-            pass
+            if _caller_cancelled():
+                raise
 
     async def wait_drained(self) -> None:
         """Lets the send loop finish what is queued, then waits for it.
@@ -330,35 +338,36 @@ class OutboundPacer:
             return
         await self._wait_playout_bounded(wait_s, sleep)
 
-    async def stop(self) -> None:
-        """Stops the send loop and discards all queued audio; idempotent."""
-        if self._stopped:
-            return
-        self._stopped = True
-        logger.info(
-            "Stopping audio pacer and clearing queues",
-            extra=self._log_extra("ces_pacer_stop", None),
-        )
-        self._stop_event.set()
+    async def _cancel_loop_task(self) -> None:
         # A pacer error can lead to stop() being called from the pacer task
         # itself; it must not cancel or await itself.
         task = self._task
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                logger.info(
-                    "Pacer task cancelled as expected",
-                    extra=self._log_extra("ces_pacer_stop", None),
-                )
-            except Exception:  # pylint: disable=broad-exception-caught
-                logger.error(
-                    "Error during pacer task cancellation",
-                    exc_info=True,
-                    extra=self._log_extra("ces_pacer_error", None),
-                )
+        if task is None or task is asyncio.current_task():
+            return
+        task.cancel()
+        try:
+            await self._await_cancelled_task(task)
+        finally:
             self._task = None
+
+    async def _await_cancelled_task(self, task: asyncio.Task[None]) -> None:
+        try:
+            await task
+        except asyncio.CancelledError:
+            if _caller_cancelled():
+                raise
+            logger.info(
+                "Pacer task cancelled as expected",
+                extra=self._log_extra("ces_pacer_stop", None),
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.error(
+                "Error during pacer task cancellation",
+                exc_info=True,
+                extra=self._log_extra("ces_pacer_error", None),
+            )
+
+    def _clear_outbound_queue(self) -> None:
         self._buffer.clear()
         cleared = self._drain_queue()
         if cleared:
@@ -369,11 +378,26 @@ class OutboundPacer:
                     "ces_pacer_stop", {"cleared_count": cleared}
                 ),
             )
-        else:
-            logger.info(
-                "Audio OUTBOUND queue is empty",
-                extra=self._log_extra("ces_pacer_stop", None),
-            )
+            return
+        logger.info(
+            "Audio OUTBOUND queue is empty",
+            extra=self._log_extra("ces_pacer_stop", None),
+        )
+
+    async def stop(self) -> None:
+        """Stops the send loop and discards all queued audio; idempotent."""
+        if self._stopped:
+            return
+        self._stopped = True
+        logger.info(
+            "Stopping audio pacer and clearing queues",
+            extra=self._log_extra("ces_pacer_stop", None),
+        )
+        self._stop_event.set()
+        try:
+            await self._cancel_loop_task()
+        finally:
+            self._clear_outbound_queue()
 
     def _drain_queue(self) -> int:
         cleared = 0

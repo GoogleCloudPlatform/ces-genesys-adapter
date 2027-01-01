@@ -2894,3 +2894,110 @@ async def test_shutdown_cancel_at_cap_emits_call_end_and_bounds_abort(
         **extra,
     }
     harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+def _attach_failing_open(
+    session: call_session.CallSession,
+    entered: asyncio.Event,
+    release: asyncio.Event,
+) -> tuple[list[int], list[int]]:
+    open_n: list[int] = [0]
+
+    async def _failing_open(*, deadline: float) -> None:
+        del deadline
+        open_n[0] += 1
+        entered.set()
+        await release.wait()
+        raise base.BackendOpenError(
+            retryable=True,
+            code="connect_timeout",
+            caller_info=base.INFO_SETUP_FAILED,
+        )
+
+    session._backend.open = _failing_open
+    return open_n, _count_aborts(session)
+
+
+def _gate_closed_send(
+    sock: genesys_peer.FakeGenesysSocket,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    paused, resume = asyncio.Event(), asyncio.Event()
+    orig_send = sock.send
+
+    async def _gated_send(data, *, timeout_s=None):
+        paused.set()
+        await resume.wait()
+        await orig_send(data, timeout_s=timeout_s)
+
+    sock.send = _gated_send
+    return paused, resume
+
+
+async def _race_late_open(
+    session: call_session.CallSession,
+    sock: genesys_peer.FakeGenesysSocket,
+    racer_ctx: tuple[str, asyncio.Event, asyncio.Task[None]],
+) -> asyncio.Task[None]:
+    racer, release, st = racer_ctx
+    if racer == "shutdown":
+        rt = asyncio.create_task(session.shutdown_for_instance_stop())
+        release.set()
+        return rt
+    paused, resume = _gate_closed_send(sock)
+    rt = asyncio.create_task(session.hangup(send_closed=True))
+    await asyncio.wait_for(paused.wait(), timeout=1.0)
+    release.set()
+    await asyncio.wait_for(st, timeout=1.0)
+    resume.set()
+    return rt
+
+
+async def _run_late_open_failure_no_steal(
+    cap: telemetry.LogCapture, racer: str
+):
+    unreg, entered, release = [], asyncio.Event(), asyncio.Event()
+    session, link, sock, clk = _build_session(
+        on_unregister=lambda: unreg.append(1), jitter=lambda _: 0.0
+    )
+    open_n, aborts = _attach_failing_open(session, entered, release)
+    st = asyncio.create_task(session.start(_START))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    rt = await _race_late_open(session, sock, (racer, release, st))
+    await _step_clk(clk, 0.0, 0.0, 1.0)
+    await asyncio.wait_for(
+        asyncio.gather(rt, st, return_exceptions=True), timeout=1.0
+    )
+    link._cancel_timed_close()
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "open_n": open_n[0],
+        "aborts": len(aborts),
+        "unreg": len(unreg),
+        "timers": clk.pending_timers,
+    }
+
+
+_HANGUP_END = dict(
+    end_cause="caller_close", end_sys_error=None, disc_n=0, disc_vars=None
+)
+_SHUTDOWN_END = dict(
+    end_cause="instance_shutdown",
+    end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+    disc_n=1,
+    disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+)
+
+
+@pytest.mark.parametrize(
+    ("racer", "extra"), [("hangup", _HANGUP_END), ("shutdown", _SHUTDOWN_END)]
+)
+@pytest.mark.asyncio
+async def test_setup_open_failure_during_hangup_or_shutdown_no_steal(
+    log_capture, racer, extra
+):
+    """Late open failure after hangup or shutdown cannot steal teardown."""
+    out = await _run_late_open_failure_no_steal(log_capture, racer)
+    want = dict(
+        state=_S.CLOSED, end_n=1, open_n=1, aborts=1, unreg=1, timers=0, **extra
+    )
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)

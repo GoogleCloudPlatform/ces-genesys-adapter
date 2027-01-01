@@ -191,6 +191,9 @@ class GenesysWS:
     def _init_setup_state(self) -> None:
         self._open_received = False
         self._probe_end_emitted = False
+        self._shutdown_disconnect_claimed = False
+        self._shutdown_binary_logged = False
+        self._shutdown_text_logged = False
         self._setup_task: asyncio.Task[None] | None = None
         self._timed_close_task: asyncio.Task[None] | None = None
         self._probe_started_at: float | None = None
@@ -457,7 +460,11 @@ class GenesysWS:
         )
 
     def _handle_post_disconnect_text(self, message_type: Any) -> None:
-        """Logs `genesys_unexpected_message` for ignored frames."""
+        """Logs `genesys_unexpected_message`; once after shutdown disconnect."""
+        if self._shutdown_disconnect_claimed:
+            if self._shutdown_text_logged:
+                return
+            self._shutdown_text_logged = True
         state = self.call.state.value if self.call is not None else "closed"
         extra = self._log_extra(
             "genesys_unexpected_message",
@@ -955,6 +962,24 @@ class GenesysWS:
             extra=self._log_extra("genesys_disconnect_audio_drain"),
         )
 
+    def _claim_disconnect(
+        self, output_variables: Mapping[str, Any] | None
+    ) -> bool:
+        if self.disconnect_initiated:
+            logger.info(
+                "Disconnect already in progress, skipping duplicate call",
+                extra=self._log_extra("genesys_disconnect_duplicate"),
+            )
+            return False
+        self.disconnect_initiated = True
+        if (
+            output_variables
+            and output_variables.get("SYS_ERROR")
+            == base.SYS_ERROR_INSTANCE_SHUTDOWN
+        ):
+            self._shutdown_disconnect_claimed = True
+        return True
+
     async def send_disconnect(
         self,
         reason: str = "completed",
@@ -968,13 +993,8 @@ class GenesysWS:
           info: Optional fixed caller-facing info string.
           output_variables: Optional key/value map forwarded to Architect.
         """
-        if self.disconnect_initiated:
-            logger.info(
-                "Disconnect already in progress, skipping duplicate call",
-                extra=self._log_extra("genesys_disconnect_duplicate"),
-            )
+        if not self._claim_disconnect(output_variables):
             return False
-        self.disconnect_initiated = True
         logger.info(
             "Preparing to send disconnect",
             extra=self._log_extra(
@@ -1010,6 +1030,17 @@ class GenesysWS:
         self.last_server_sequence_number += 1
         return self.last_server_sequence_number
 
+    def _log_ignored_binary(self) -> None:
+        """Logs ignored binary frames; once per call after shutdown."""
+        if self._shutdown_disconnect_claimed:
+            if self._shutdown_binary_logged:
+                return
+            self._shutdown_binary_logged = True
+        logger.info(
+            "GenesysWS: Ignoring binary message during disconnect",
+            extra=self._log_extra("genesys_ignore_binary"),
+        )
+
     async def handle_binary_message(self, message: bytes) -> None:
         """Forwards caller audio to the call.
 
@@ -1017,10 +1048,7 @@ class GenesysWS:
           message: PCMU audio at 8 kHz.
         """
         if self.disconnect_initiated:
-            logger.info(
-                "GenesysWS: Ignoring binary message during disconnect",
-                extra=self._log_extra("genesys_ignore_binary"),
-            )
+            self._log_ignored_binary()
             return
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
