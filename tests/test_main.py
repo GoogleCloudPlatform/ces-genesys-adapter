@@ -32,12 +32,16 @@ import websockets
 from websockets import protocol as ws_protocol
 
 from src import auth
+from src import call_session
 from src import detached_tasks
 from src import genesys_ws
 from src import health
 from src import main
 from src import settings as settings_lib
 from src import shutdown
+from src.backends import ces_websocket
+from tests.fakes import ces_server
+from tests.fakes import harness
 from tests.fakes import starlette_ws
 from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
@@ -85,6 +89,12 @@ class FastApiWebSocketAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, 1006)
 
 
+async def _flush_event_loop() -> None:
+    done = asyncio.Event()
+    asyncio.get_running_loop().call_soon(done.set)
+    await asyncio.wait_for(done.wait(), timeout=1.0)
+
+
 class GenesysWsConnectionClosedTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_connection_closed_ok_is_logged_as_info(self):
@@ -93,12 +103,16 @@ class GenesysWsConnectionClosedTest(unittest.IsolatedAsyncioTestCase):
         genesys_socket = mock.MagicMock()
         genesys_socket.__aiter__ = mock.MagicMock(return_value=genesys_socket)
         genesys_socket.__anext__ = mock.AsyncMock(side_effect=closed_ok)
+        tracker = detached_tasks.DetachedTaskTracker()
+        deps = genesys_ws.GenesysDeps(detached_tasks=tracker)
         handler = genesys_ws.GenesysWS(
-            genesys_socket, adapter_session_id="test-session-123"
+            genesys_socket, adapter_session_id="test-session-123", deps=deps
         )
 
         with mock.patch.object(genesys_ws, "logger") as mock_logger:
             await handler.handle_connection()
+            await _flush_event_loop()
+            await asyncio.wait_for(tracker.drain(1.0), timeout=1.0)
 
         error_calls = [
             call
@@ -764,6 +778,278 @@ async def test_adapter_send_rejects_invalid_timeout_values(bad_timeout):
     verify_contract_terms(
         result, expected=dict(raised=True, send_calls=0, state_open=True)
     )
+
+
+def _configure_endpoint_env(
+    monkeypatch: pytest.MonkeyPatch, *, api_key: str
+) -> health.HealthChecker:
+    _patch_signal_table(monkeypatch)
+    checker = health.HealthChecker()
+    monkeypatch.setattr(main, "health_checker", checker)
+    monkeypatch.setattr(auth.auth_provider, "initialize_adc", lambda: "proj-1")
+
+    async def _ok_token() -> str:
+        return "tok-ok"
+
+    monkeypatch.setattr(auth.auth_provider, "get_token", _ok_token)
+    patched = dataclasses.replace(
+        settings_lib.settings, genesys_api_key=api_key, genesys_client_secret=""
+    )
+    monkeypatch.setattr(auth, "settings", patched)
+    monkeypatch.setattr(settings_lib, "settings", patched)
+    return checker
+
+
+async def _drive_late_open_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    key = "ENDPOINT-TEST-API-KEY"
+    checker = _configure_endpoint_env(monkeypatch, api_key=key)
+    ref = ces_server.RefusingCesConnect()
+    bdeps = ces_websocket.CesBackendDeps(
+        connect=ref, auth_client=ces_server.FakeCesAuthClient()
+    )
+    monkeypatch.setattr(
+        call_session.factory,
+        "create_backend",
+        lambda le: ces_websocket.CesWebSocketBackend(le, deps=bdeps),
+    )
+    return await _exec_late_open_lifespan(checker=checker, key=key, ref=ref)
+
+
+async def _exec_late_open_lifespan(
+    *,
+    checker: health.HealthChecker,
+    key: str,
+    ref: ces_server.RefusingCesConnect,
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    test_app = FastAPI()
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        async with main.lifespan(test_app):
+            ws = starlette_ws.FakeStarletteWebSocket(
+                starlette_ws.StarletteWSConfig(
+                    app=test_app,
+                    headers={"x-api-key": key},
+                    on_accept=checker.set_draining,
+                )
+            )
+            await _exchange_late_open(ws)
+            await asyncio.wait_for(
+                test_app.state.detached_tasks.drain(2.0), timeout=2.0
+            )
+            summary = _late_open_summary(
+                ws=ws, connect_calls=ref.calls, cap=cap
+            )
+            return summary, cap
+    finally:
+        cap.detach()
+
+
+async def _exchange_late_open(
+    ws: starlette_ws.FakeStarletteWebSocket,
+) -> None:
+    task = asyncio.create_task(main.websocket_endpoint(ws))
+    try:
+        ws.push_text(harness.open_frame())
+        await ws.wait_frame("disconnect")
+        ws.push_text(harness.close_frame())
+        await ws.wait_frame("closed")
+    finally:
+        ws.disconnect_inbound()
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+def _late_open_summary(
+    *,
+    ws: starlette_ws.FakeStarletteWebSocket,
+    connect_calls: int,
+    cap: telemetry.LogCapture,
+) -> dict[str, Any]:
+    disc = next(f for f in ws.sent_frames if f.get("type") == "disconnect")
+    ends = [
+        (ev.record.get("cause"), ev.record.get("sys_error"))
+        for ev in cap.events
+        if ev.log_type == "call_end"
+    ]
+    params = disc.get("parameters", {})
+    closed_n = sum(1 for f in ws.sent_frames if f.get("type") == "closed")
+    return dict(
+        disc_reason=params.get("reason"),
+        disc_vars=params.get("outputVariables"),
+        closed_n=closed_n,
+        connect_calls=connect_calls,
+        call_ends=ends,
+        open_calls=ws.app.state.open_calls.count,
+        detached=ws.app.state.detached_tasks.active_count,
+    )
+
+
+async def _run_missing_lifespan_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    key = "ENDPOINT-TEST-API-KEY"
+    _configure_endpoint_env(monkeypatch, api_key=key)
+    ws = starlette_ws.FakeStarletteWebSocket(
+        starlette_ws.StarletteWSConfig(
+            app=FastAPI(), headers={"x-api-key": key}
+        )
+    )
+    raised = False
+    try:
+        await asyncio.wait_for(main.websocket_endpoint(ws), timeout=1.0)
+    except AttributeError:
+        raised = True
+    return dict(raised=raised, accepted=ws.accepted, sent=len(ws.sent_frames))
+
+
+def _make_gated_ces_script(
+    gates: tuple[asyncio.Event, asyncio.Event],
+):
+    half_close_seen, release_close = gates
+
+    async def _script(index: int, ces: ces_server.FakeCesConnection) -> None:
+        del index
+        await ces.wait_for(
+            lambda m: m.get("realtimeInput", {}).get("event", {}).get("event")
+            == "sys.remote-call-disconnected"
+        )
+        await ces.wait_for(lambda m: m == {"clientHalfClose": True})
+        half_close_seen.set()
+        await asyncio.wait_for(release_close.wait(), timeout=2.0)
+        await ces.send({"endSession": {"metadata": {}}})
+        await ces.connection.close()
+
+    return _script
+
+
+async def _drive_live_endpoint_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    key = "ENDPOINT-TEST-API-KEY"
+    _configure_endpoint_env(monkeypatch, api_key=key)
+    bdeps = ces_websocket.CesBackendDeps(
+        auth_client=ces_server.FakeCesAuthClient()
+    )
+    gates = (asyncio.Event(), asyncio.Event())
+    async with ces_server.FakeCesServer(_make_gated_ces_script(gates)) as srv:
+        monkeypatch.setattr(
+            call_session.factory,
+            "create_backend",
+            lambda le: ces_websocket.CesWebSocketBackend(
+                le, srv.base_url, deps=bdeps
+            ),
+        )
+        return await _exec_live_endpoint_lifespan(key=key, srv=srv, gates=gates)
+
+
+async def _exec_live_endpoint_lifespan(
+    *,
+    key: str,
+    srv: ces_server.FakeCesServer,
+    gates: tuple[asyncio.Event, asyncio.Event],
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    test_app = FastAPI()
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        async with main.lifespan(test_app):
+            ws = starlette_ws.FakeStarletteWebSocket(
+                starlette_ws.StarletteWSConfig(
+                    app=test_app, headers={"x-api-key": key}
+                )
+            )
+            live = await _exchange_live_endpoint_call(ws, gates=gates)
+            await asyncio.wait_for(
+                test_app.state.detached_tasks.drain(2.0), timeout=2.0
+            )
+            await asyncio.wait_for(
+                srv.connections[0].closed.wait(), timeout=2.0
+            )
+            return _live_endpoint_summary(ws=ws, live=live, cap=cap), cap
+    finally:
+        gates[1].set()
+        cap.detach()
+
+
+async def _exchange_live_endpoint_call(
+    ws: starlette_ws.FakeStarletteWebSocket,
+    *,
+    gates: tuple[asyncio.Event, asyncio.Event],
+) -> tuple[int, int]:
+    task = asyncio.create_task(main.websocket_endpoint(ws))
+    try:
+        ws.push_text(harness.open_frame())
+        await ws.wait_frame("opened")
+        open_live = ws.app.state.open_calls.count
+        ws.push_text(harness.close_frame())
+        await asyncio.wait_for(gates[0].wait(), timeout=2.0)
+        return open_live, ws.app.state.detached_tasks.active_count
+    finally:
+        gates[1].set()
+        ws.disconnect_inbound()
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+def _live_endpoint_summary(
+    *,
+    ws: starlette_ws.FakeStarletteWebSocket,
+    live: tuple[int, int],
+    cap: telemetry.LogCapture,
+) -> dict[str, Any]:
+    ends = [
+        ev.record.get("cause") for ev in cap.events if ev.log_type == "call_end"
+    ]
+    closed_n = sum(1 for f in ws.sent_frames if f.get("type") == "closed")
+    return dict(
+        open_calls_live=live[0],
+        detached_live=live[1],
+        open_calls_after=ws.app.state.open_calls.count,
+        closed_n=closed_n,
+        call_ends=ends,
+        detached_after=ws.app.state.detached_tasks.active_count,
+    )
+
+
+@pytest.mark.asyncio
+async def test_endpoint_late_open_after_set_draining_sends_shutdown(
+    monkeypatch,
+):
+    """open after set_draining gets INSTANCE_SHUTDOWN via real endpoint."""
+    result, cap = await _drive_late_open_endpoint(monkeypatch)
+    want = dict(
+        disc_reason="completed",
+        disc_vars={"SYS_ERROR": "INSTANCE_SHUTDOWN"},
+        closed_n=1,
+        connect_calls=0,
+        call_ends=[("instance_shutdown", "INSTANCE_SHUTDOWN")],
+        open_calls=0,
+        detached=0,
+    )
+    verify_contract_terms(result, expected=want, logs=cap)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_fails_loudly_when_lifespan_state_missing(monkeypatch):
+    """Missing lifespan state on app.state raises AttributeError directly."""
+    result = await _run_missing_lifespan_endpoint(monkeypatch)
+    verify_contract_terms(
+        result, expected=dict(raised=True, accepted=False, sent=0)
+    )
+
+
+@pytest.mark.asyncio
+async def test_endpoint_wires_lifespan_registry_and_tracker(monkeypatch):
+    """Real endpoint wires lifespan open_calls and detached_tasks to call."""
+    result, cap = await _drive_live_endpoint_wiring(monkeypatch)
+    want = dict(
+        open_calls_live=1,
+        detached_live=1,
+        open_calls_after=0,
+        closed_n=1,
+        call_ends=["caller_close"],
+        detached_after=0,
+    )
+    verify_contract_terms(result, expected=want, logs=cap)
 
 
 if __name__ == "__main__":

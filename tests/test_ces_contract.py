@@ -35,7 +35,9 @@ import pytest
 
 from src import auth
 from src import call_session
+from src import detached_tasks
 from src import genesys_ws
+from src import shutdown
 from src.backends import ces_websocket
 from tests.fakes import ces_server
 from tests.fakes import clock as fake_clock
@@ -112,7 +114,16 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.genesys = FakeGenesysSocket()
-        self.handler = genesys_ws.GenesysWS(self.genesys, "adapter-uuid-1")
+        self.detached_tasks = detached_tasks.DetachedTaskTracker()
+        self.open_calls = shutdown.OpenCallRegistry()
+        self.handler = genesys_ws.GenesysWS(
+            self.genesys,
+            "adapter-uuid-1",
+            deps=genesys_ws.GenesysDeps(
+                detached_tasks=self.detached_tasks,
+                open_calls=self.open_calls,
+            ),
+        )
 
     async def asyncTearDown(self):
         self.genesys.end()
@@ -122,6 +133,7 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
                 self.handler._teardown_task,  # pylint: disable=protected-access
                 _TIMEOUT_S,
             )
+        await asyncio.wait_for(self.detached_tasks.drain(2.0), _TIMEOUT_S)
         await self._stack.aclose()
 
     def _use_backend_url(self, base_url: str) -> None:
@@ -202,7 +214,6 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
             disconnect["parameters"],
             {
                 "reason": "completed",
-                "info": "Session has ended successfully in CES",
                 "outputVariables": {"disposition": "Resolved", "count": "2"},
             },
         )
@@ -279,8 +290,9 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
     async def test_caller_hangup_signals_ces_and_closes(self):
         async def script(_, ces: FakeCesConnection) -> None:
             await ces.wait_for(_is_event(_DISCONNECT_EVENT))
+            await ces.wait_for(lambda m: m == {"clientHalfClose": True})
             await ces.send({"endSession": {"metadata": {}}})
-            await ces.closed.wait()
+            await ces.connection.close()
 
         async with FakeCesServer(script) as server:
             await self._start_call(server)
@@ -300,11 +312,12 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_goaway_reconnects_to_same_session(self):
         async def script(index: int, ces: FakeCesConnection) -> None:
-            await ces.wait_for(_is_event("session_start"))
             if index == 0:
+                await ces.wait_for(_is_event("session_start"))
                 await ces.send({"goAway": {}})
                 await ces.closed.wait()
                 return
+            await ces.wait_for(lambda m: "config" in m)
             await ces.send_audio(800)
             await ces.send({"endSession": {"metadata": {"params": {"k": "v"}}}})
             await ces.connection.close()
@@ -316,9 +329,7 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(server.connections), 2)
         first, second = (c.received[0]["config"] for c in server.connections)
         self.assertEqual(first["session"], second["session"])
-        # Current behavior, to be changed by D10: the reconnect replays a
-        # historicalContexts chunk and repeats the kickstart.
-        self.assertIn("historicalContexts", second)
+        self.assertNotIn("historicalContexts", second)
         self.assertEqual(disconnect["parameters"]["reason"], "completed")
         self.assertEqual(
             disconnect["parameters"]["outputVariables"], {"k": "v"}
@@ -330,10 +341,8 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
         disconnect = await self._wait_for_disconnect()
 
         self.assertEqual(disconnect["parameters"]["reason"], "error")
-        self.assertTrue(
-            disconnect["parameters"]["info"].startswith(
-                "CES Connection/Config Error"
-            )
+        self.assertEqual(
+            disconnect["parameters"]["info"], "Agent session setup failed"
         )
         self.assertFalse(self.genesys.messages("opened"))
 
@@ -397,7 +406,7 @@ class CesContractTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             disconnect["parameters"],
-            {"reason": "error", "info": "CES WS Closed: 1000"},
+            {"reason": "error", "info": "Agent session setup failed"},
         )
 
     async def test_transient_open_failure_is_retried(self):
@@ -536,10 +545,15 @@ def test_call_state_rejects_illegal_transitions_after_closed(
     path, after_closed
 ):
     """Valid CallState transitions succeed; moves out of CLOSED are rejected."""
+    clk = fake_clock.FakeClock()
+    gdeps = genesys_ws.GenesysDeps(
+        detached_tasks=detached_tasks.DetachedTaskTracker(clock=clk),
+        clock=clk,
+    )
     session = call_session.CallSession(
-        genesys_ws.GenesysWS(FakeGenesysSocket(), "sess-state-1"),
+        genesys_ws.GenesysWS(FakeGenesysSocket(), "sess-state-1", deps=gdeps),
         "sess-state-1",
-        deps=call_session.CallDeps(clock=fake_clock.FakeClock()),
+        deps=call_session.CallDeps(clock=clk),
     )
     actual = _apply_call_state_path(
         session, path=path, after_closed=after_closed

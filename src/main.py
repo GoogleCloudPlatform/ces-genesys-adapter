@@ -38,6 +38,7 @@ from .backends.base import Clock
 from .backends.base import SystemClock
 from .detached_tasks import DEFAULT_DETACHED_TASK_CAP
 from .detached_tasks import DetachedTaskTracker
+from .genesys_ws import GenesysDeps
 from .genesys_ws import GenesysWS
 from .health import health_checker
 from .logging_utils import setup_logger
@@ -395,6 +396,30 @@ async def readiness_check():
     )
 
 
+async def _serve_accepted_websocket(websocket: WebSocket) -> None:
+    """Validates lifespan state, accepts WebSocket, and runs `GenesysWS`."""
+    deps = GenesysDeps(
+        detached_tasks=websocket.app.state.detached_tasks,
+        open_calls=websocket.app.state.open_calls,
+        is_draining=lambda: health_checker.is_draining,
+    )
+    await websocket.accept()
+    adapted_ws = FastApiWebSocketAdapter(websocket)
+    adapter_session_id = str(uuid.uuid4())
+    logger.info(
+        "New WebSocket connection accepted via FastAPI",
+        extra={
+            "log_type": "connection_start",
+            "remote_address": str(websocket.client),
+            "adapter_session_id": adapter_session_id,
+        },
+    )
+    genesys_ws = GenesysWS(
+        adapted_ws, adapter_session_id=adapter_session_id, deps=deps
+    )
+    await genesys_ws.handle_connection()
+
+
 @app.websocket("/{path:path}")
 async def websocket_endpoint(websocket: WebSocket):
 
@@ -418,20 +443,7 @@ async def websocket_endpoint(websocket: WebSocket):
         )
         return
 
-    # Accept WebSocket connection and hand over to GenesysWS handler
-    await websocket.accept()
-    adapted_ws = FastApiWebSocketAdapter(websocket)
-    adapter_session_id = str(uuid.uuid4())
-    logger.info(
-        "New WebSocket connection accepted via FastAPI",
-        extra={
-            "log_type": "connection_start",
-            "remote_address": str(websocket.client),
-            "adapter_session_id": adapter_session_id,
-        },
-    )
-    genesys_ws = GenesysWS(adapted_ws, adapter_session_id=adapter_session_id)
-    await genesys_ws.handle_connection()
+    await _serve_accepted_websocket(websocket)
 
 
 def main():

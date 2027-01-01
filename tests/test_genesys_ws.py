@@ -20,7 +20,9 @@ from unittest import mock
 
 from websockets import protocol
 
+from src import detached_tasks
 from src import genesys_ws
+from tests.fakes import clock as fake_clock
 
 _MONO = {"type": "audio", "format": "PCMU", "channels": ["external"]}
 
@@ -82,7 +84,12 @@ class ServerMessagesTest(unittest.IsolatedAsyncioTestCase):
     def _handler(self) -> tuple[genesys_ws.GenesysWS, mock.AsyncMock]:
         socket = mock.AsyncMock()
         socket.state = protocol.State.OPEN
-        handler = genesys_ws.GenesysWS(socket, "adapter-uuid-1")
+        clk = fake_clock.FakeClock()
+        deps = genesys_ws.GenesysDeps(
+            detached_tasks=detached_tasks.DetachedTaskTracker(clock=clk),
+            clock=clk,
+        )
+        handler = genesys_ws.GenesysWS(socket, "adapter-uuid-1", deps=deps)
         handler.client_session_id = "genesys-session-1"
         handler.last_client_sequence_number = 7
         return handler, socket
