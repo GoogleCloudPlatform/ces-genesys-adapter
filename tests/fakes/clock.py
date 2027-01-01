@@ -16,6 +16,7 @@
 
 import asyncio
 import heapq
+import math
 
 
 async def _yield() -> None:
@@ -71,3 +72,18 @@ class FakeClock:
     def pending_timers(self) -> int:
         """Returns number of active sleepers waiting on this clock."""
         return sum(1 for _, _, fut in self._timers if not fut.done())
+
+    @property
+    def next_seq(self) -> int:
+        """Returns sequence watermark for timers registered after this point."""
+        return self._seq + 1
+
+    def timers_at(self, deadline: float, *, min_seq: int = 0) -> int:
+        """Returns count of active sleepers scheduled at `deadline`."""
+        return sum(
+            1
+            for due, seq, fut in self._timers
+            if seq >= min_seq
+            and not fut.done()
+            and math.isclose(due, deadline, abs_tol=1e-9)
+        )

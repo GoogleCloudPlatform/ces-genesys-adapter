@@ -536,6 +536,19 @@ class CallSession:
             return False
         return self.transition_state(CallState.CLOSED)
 
+    def close_rejected_open(self) -> bool:
+        """Claims `OPENING -> CLOSED` for a late `open` while draining."""
+        return self._claim_opening_failure()
+
+    def emit_rejected_open_end(self) -> None:
+        """Logs `call_end` for a draining-rejected late `open` (no abort)."""
+        self._close_call(
+            CallEndRecord(
+                cause="instance_shutdown",
+                sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+            )
+        )
+
     def _is_v2(self) -> bool:
         """Returns True when v2 lifecycle and detached teardown are active."""
         return self._v2_mode or self._detached_tasks is not None
