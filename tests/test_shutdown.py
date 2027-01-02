@@ -19,6 +19,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 import dataclasses
+import json
 import math
 import signal
 import time
@@ -26,6 +27,7 @@ from typing import Any
 
 from fastapi.websockets import WebSocketState
 import pytest
+import websockets
 from websockets import protocol as ws_protocol
 
 from src import auth
@@ -1646,6 +1648,157 @@ async def test_sigterm_during_ending_drain_stops_drain_sends_shutdown(
         end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
         open_calls_after=0,
         open_ces_sockets=0,
+        completed=[signal.SIGTERM],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+async def _run_post_shutdown_frame_flood() -> dict[str, Any]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        await gws.send_disconnect(
+            "completed",
+            output_variables={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        )
+        for seq in range(2, 52):
+            await gws.handle_binary_message(b"\xff" * 160)
+            frame = {"version": "2", "type": "update", "seq": seq, "id": "g"}
+            await gws.handle_text_message(json.dumps(frame))
+        types = [e.log_type for e in h.logs.events]
+        return dict(
+            bin_logs=types.count("genesys_ignore_binary"),
+            txt_logs=types.count("genesys_unexpected_message"),
+        )
+
+
+async def _close_on_half_close(
+    index: int, ces: ces_server.FakeCesConnection
+) -> None:
+    del index
+    await ces.wait_for(lambda m: "clientHalfClose" in m)
+    await ces.connection.close(1000)
+
+
+async def _drop_during_ending(h: harness.AdapterTestHarness) -> None:
+    await _send_agent_audio_and_end(h.ces_server.connections[0])
+    await h.wait_until(h.genesys_send_paused.is_set)
+    h.genesys.drop(websockets.exceptions.ConnectionClosedOK(None, None))
+    await h.wait_until(lambda: h.open_calls.count == 0)
+
+
+def _build_skip_harness(mode: str) -> harness.AdapterTestHarness:
+    cfg = harness.HarnessConfig(
+        script=_close_on_half_close if mode == "hanging_up" else None
+    )
+    h = harness.AdapterTestHarness.ces_default(cfg)
+    if mode == "hanging_up":
+        h.with_slow_genesys_send("closed")
+    elif mode == "ending_after_drop":
+        h.with_slow_genesys_send("audio")
+    return h
+
+
+async def _enter_skip_state(h: harness.AdapterTestHarness, mode: str) -> None:
+    await h.start_v2()
+    await h.exchange(harness.open_frame(), until="opened")
+    if mode == "after_disconnect":
+        await h.ces_server.connections[0].send(
+            {"sessionOutput": {"endSession": {}}}
+        )
+        await h.wait_until(lambda: bool(h.genesys.messages("disconnect")))
+    elif mode == "hanging_up":
+        h.genesys.push(harness.close_frame())
+        await h.wait_until(h.genesys_send_paused.is_set)
+    else:
+        await _drop_during_ending(h)
+
+
+async def _run_sigterm_skip_case(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> dict[str, Any]:
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    monkeypatch.setattr(pacer, "_QUEUE_GET_TIMEOUT_S", 0.001)
+    async with _build_skip_harness(mode) as h:
+        await _enter_skip_state(h, mode)
+        discs_before = len(h.genesys.messages("disconnect"))
+        summary, completed = await h.drain_instance(advance_s=0.0)
+        h.release_genesys_send()
+        await h.wait_until(lambda: h.open_calls.count == 0)
+        out = h.call_outcome()
+        return dict(
+            extra_discs=len(h.genesys.messages("disconnect")) - discs_before,
+            elapsed_s=round(summary.elapsed_s, 2),
+            end_cause=out["end_cause"],
+            end_n=out["end_n"],
+            completed=completed,
+        )
+
+
+async def _run_stalled_send_and_half_open_ces() -> dict[str, Any]:
+    h = (
+        harness.AdapterTestHarness.ces_default()
+        .with_slow_genesys_send("disconnect")
+        .with_slow_ces_close()
+    )
+    async with h:
+        await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        summary, completed = await h.drain_instance(advance_s=0.5)
+        out = h.call_outcome()
+        return dict(
+            elapsed_s=round(summary.elapsed_s, 2),
+            open_ces_sockets=h.ces_server.open_socket_count,
+            ces_aborts=h.ces_aborts,
+            end_cause=out["end_cause"],
+            end_sys_error=out["end_sys_error"],
+            completed=completed,
+        )
+
+
+@pytest.mark.asyncio
+async def test_post_shutdown_disconnect_logs_only_first_ignored_frame():
+    """50 binary + 50 text frames after shutdown disconnect log once each."""
+    result = await _run_post_shutdown_frame_flood()
+    verify_contract_terms(result, expected=dict(bin_logs=1, txt_logs=1))
+
+
+@pytest.mark.parametrize(
+    ("mode", "want_cause"),
+    [
+        ("after_disconnect", "agent_end"),
+        ("hanging_up", "caller_close"),
+        ("ending_after_drop", "agent_end"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sigterm_after_disconnect_or_hanging_up_skips_disconnect(
+    monkeypatch, mode, want_cause
+):
+    """Calls past disconnect or in HANGING_UP skip shutdown disconnect."""
+    result = await _run_sigterm_skip_case(monkeypatch, mode)
+    want = dict(
+        extra_discs=0,
+        elapsed_s=0.0,
+        end_cause=want_cause,
+        end_n=1,
+        completed=[signal.SIGTERM],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_stalled_genesys_send_and_half_open_ces_finish_within_7s():
+    """Stalled Genesys send and half-open CES finish within 7 s drain."""
+    result = await asyncio.wait_for(
+        _run_stalled_send_and_half_open_ces(), timeout=5.0
+    )
+    want = dict(
+        elapsed_s=0.5,
+        open_ces_sockets=0,
+        ces_aborts=1,
+        end_cause="instance_shutdown",
+        end_sys_error=None,
         completed=[signal.SIGTERM],
     )
     verify_contract_terms(result, expected=want)

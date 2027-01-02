@@ -416,5 +416,95 @@ async def test_pacer_drain_and_wait_exits_early_on_stop():
     harness.verify_contract_terms(actual, expected=dict(stopped=True, timers=0))
 
 
+async def _slow_unwind_send(
+    entered: asyncio.Event,
+    in_unwind: asyncio.Event,
+    release: asyncio.Event,
+) -> None:
+    entered.set()
+    try:
+        await release.wait()
+    except asyncio.CancelledError:
+        in_unwind.set()
+        await release.wait()
+        raise
+
+
+async def _noop_pacer_err(msg: str) -> None:
+    del msg
+
+
+def _make_slow_unwind_pacer():
+    entered, in_unwind, release = (asyncio.Event() for _ in range(3))
+    out = pacer.OutboundPacer(
+        send=lambda _c: _slow_unwind_send(entered, in_unwind, release),
+        sink_open=lambda: True,
+        log_extra=_log_extra,
+        on_error=_noop_pacer_err,
+    )
+    out.enqueue(b"\xff" * 4000)
+    out.enqueue(b"\xff" * 4000)
+    out.start()
+    return out, entered, in_unwind, release
+
+
+async def _await_caller_cancelled(
+    task: asyncio.Task[None], release: asyncio.Event
+) -> bool:
+    task.cancel()
+    release.set()
+    try:
+        await asyncio.wait_for(task, timeout=2.0)
+        return False
+    except asyncio.CancelledError:
+        return True
+
+
+async def _call_and_record(
+    out: pacer.OutboundPacer, method_name: str, ran_after: list[bool]
+) -> None:
+    await getattr(out, method_name)()
+    ran_after.append(True)
+
+
+async def _run_pacer_caller_cancel(method_name: str) -> dict[str, object]:
+    out, entered, in_unwind, release = _make_slow_unwind_pacer()
+    ran_after: list[bool] = []
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    caller_task = asyncio.create_task(
+        _call_and_record(out, method_name, ran_after)
+    )
+    await asyncio.wait_for(in_unwind.wait(), timeout=2.0)
+    cancelled = await _await_caller_cancelled(caller_task, release)
+    result: dict[str, object] = dict(
+        cancelled=cancelled, ran_after=len(ran_after)
+    )
+    if method_name == "stop":
+        result["queued_after"] = out._queue.qsize() + len(out._buffer)
+        result["task_cleared"] = out._task is None
+    return result
+
+
+@pytest.mark.parametrize(
+    ("method_name", "want"),
+    [
+        (
+            "stop",
+            dict(
+                cancelled=True, ran_after=0, queued_after=0, task_cleared=True
+            ),
+        ),
+        ("cancel_task", dict(cancelled=True, ran_after=0)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pacer_stop_and_cancel_task_reraise_caller_cancellation(
+    method_name, want
+):
+    """stop() and cancel_task() re-raise when the calling task is cancelled."""
+    actual = await _run_pacer_caller_cancel(method_name)
+    harness.verify_contract_terms(actual, expected=want)
+
+
 if __name__ == "__main__":
     unittest.main()
