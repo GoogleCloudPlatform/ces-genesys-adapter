@@ -173,6 +173,14 @@ class ShutdownSummary:
     elapsed_s: float = 0.0
 
 
+@dataclasses.dataclass(frozen=True)
+class SignalHandlerRegistration:
+    """Handle returned by `install_signal_handlers` for restore and testing."""
+
+    coordinator: "ShutdownCoordinator"
+    restore: Callable[[], None]
+
+
 def _log_instance_shutdown(open_calls_count: int) -> None:
     """Logs `instance_shutdown` warning with count of open calls."""
     logger.warning(
@@ -183,6 +191,18 @@ def _log_instance_shutdown(open_calls_count: int) -> None:
             "open_calls": open_calls_count,
         },
     )
+
+
+def _log_drain_task_failure(task: asyncio.Task[ShutdownSummary]) -> None:
+    """Logs unexpected drain-task failure without leaking exception text."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "Instance shutdown drain failed",
+            extra={"log_type": "shutdown", "exc_type": type(exc).__name__},
+        )
 
 
 def _mark_done(
@@ -334,9 +354,49 @@ class ShutdownCoordinator:
         return self._signal_received
 
     @property
+    def drain_task(self) -> asyncio.Task[ShutdownSummary] | None:
+        """Returns the scheduled background drain task, or None (no errors)."""
+        return self._drain_task
+
+    @property
     def orphaned_task_count(self) -> int:
         """Returns count of uncooperative shutdown tasks parked past cap."""
         return len(self._orphaned_tasks)
+
+    def on_signal(self, signum: int) -> bool:
+        """Handles SIGTERM/SIGINT; ignores during drain, forwards after."""
+        if self._drain_finished:
+            self._deps.on_complete(signum)
+            return False
+        if self._signal_received:
+            return False
+        self._signal_received = True
+        self._signal_started_at = self._deps.clock.now()
+        self._schedule_drain(signum)
+        return True
+
+    def _schedule_drain(self, signum: int) -> None:
+        """Schedules `drain` on the loop, falling back if loop is closed."""
+        loop = self._deps.loop
+        if loop is None:
+            self._drain_finished = True
+            self._deps.on_complete(signum)
+            return
+        try:
+            loop.call_soon_threadsafe(self._start_drain_task, signum)
+        except RuntimeError:
+            self._drain_finished = True
+            self._deps.on_complete(signum)
+
+    def _start_drain_task(self, signum: int) -> None:
+        """Creates and retains the single background drain task."""
+        if self._drain_executed or self._drain_task is not None:
+            return
+        task = asyncio.create_task(
+            self.drain(signum), name="instance_shutdown_drain"
+        )
+        self._drain_task = task
+        task.add_done_callback(_log_drain_task_failure)
 
     def _claim_drain_execution(self) -> bool:
         """Claims single-flight execution of the drain coroutine."""
