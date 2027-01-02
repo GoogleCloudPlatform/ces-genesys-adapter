@@ -218,7 +218,12 @@ def test_ces_session_id_prefers_backend_ces_session_id_attribute():
     backend = types.SimpleNamespace(
         mode="ces", agent_session_id="agent-1", ces_session_id="ces-explicit"
     )
-    link = genesys_ws.GenesysWS(genesys_peer.FakeGenesysSocket(), "sess-1")
+    gdeps = genesys_ws.GenesysDeps(
+        detached_tasks=detached_tasks.DetachedTaskTracker()
+    )
+    link = genesys_ws.GenesysWS(
+        genesys_peer.FakeGenesysSocket(), "sess-1", deps=gdeps
+    )
     session = call_session.CallSession(link, "sess-1", backend=backend)
     harness.verify_contract_terms(
         {

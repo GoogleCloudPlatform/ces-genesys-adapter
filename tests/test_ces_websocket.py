@@ -30,6 +30,7 @@ from websockets import http11 as ws_http11
 from websockets import protocol
 
 from src import call_session
+from src import detached_tasks
 from src import genesys_ws
 from src.backends import base
 from src.backends import ces_websocket
@@ -228,7 +229,10 @@ def _legacy_dtmf_fail_session():
         raise RuntimeError("secret-dtmf-err")
 
     sock = genesys_peer.FakeGenesysSocket()
-    genesys = genesys_ws.GenesysWS(sock, "adapter-1")
+    deps = genesys_ws.GenesysDeps(
+        detached_tasks=detached_tasks.DetachedTaskTracker()
+    )
+    genesys = genesys_ws.GenesysWS(sock, "adapter-1", deps=deps)
     backend = ces_websocket.CesWebSocketBackend(_log_extra)
     backend._websocket = ces_server.FakeCesTransport(on_send=fail_send)
     return (

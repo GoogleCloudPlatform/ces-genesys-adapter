@@ -1139,9 +1139,23 @@ async def test_reject_upgrade_validates_reason_before_closing():
     verify_contract_terms(result, expected=want)
 
 
+async def _send_all_genesys_frames(gws: genesys_ws.GenesysWS) -> None:
+    await gws.send_opened()
+    await gws.send_barge_in()
+    await gws.send_error_report("DTMF_FAILURE", "Failed to send DTMF")
+    await gws.send_closed()
+    await gws.send_disconnect("completed")
+    await gws.send_audio(b"\xff" * 160)
+
+
 async def _exercise_genesys_send_timeouts() -> list[tuple[str | None, Any]]:
     sock = genesys_peer.FakeGenesysSocket()
-    gws = genesys_ws.GenesysWS(sock, "adapter-1")
+    clk = fake_clock.FakeClock()
+    deps = genesys_ws.GenesysDeps(
+        detached_tasks=detached_tasks.DetachedTaskTracker(clock=clk),
+        clock=clk,
+    )
+    gws = genesys_ws.GenesysWS(sock, "adapter-1", deps=deps)
     gws.client_session_id = "genesys-1"
     gws._selected_media = {
         "type": "audio",
@@ -1149,12 +1163,10 @@ async def _exercise_genesys_send_timeouts() -> list[tuple[str | None, Any]]:
         "channels": ["external"],
         "rate": 8000,
     }
-    await gws.send_opened()
-    await gws.send_barge_in()
-    await gws.send_error_report("DTMF_FAILURE", "Failed to send DTMF")
-    await gws.send_closed()
-    await gws.send_disconnect("completed")
-    await gws.send_audio(b"\xff" * 160)
+    try:
+        await _send_all_genesys_frames(gws)
+    finally:
+        gws._cancel_timed_close()
     return sock.send_timeouts
 
 
@@ -1313,7 +1325,10 @@ async def test_stalled_genesys_barge_in_drops_within_bound_and_keeps_listening(
 
 async def _run_precall_shutdown_noop() -> dict[str, Any]:
     pre_sock = genesys_peer.FakeGenesysSocket()
-    pre_gws = genesys_ws.GenesysWS(pre_sock, "pre-call")
+    pre_deps = genesys_ws.GenesysDeps(
+        detached_tasks=detached_tasks.DetachedTaskTracker()
+    )
+    pre_gws = genesys_ws.GenesysWS(pre_sock, "pre-call", deps=pre_deps)
     await asyncio.wait_for(pre_gws.shutdown_for_instance_stop(), timeout=1.0)
     return dict(precall_sent=len(pre_sock.sent))
 

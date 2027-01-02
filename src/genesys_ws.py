@@ -199,13 +199,6 @@ class GenesysWS:
         self._probe_started_at: float | None = None
         self._probe_opened_at: float | None = None
 
-    def _is_v2_mode(self) -> bool:
-        """Returns whether this connection runs the v2 `CallSession` path."""
-        return (
-            self._backend_factory is not None
-            or self._detached_tasks is not None
-        )
-
     def _log_extra(
         self, log_type: str, data: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -298,10 +291,6 @@ class GenesysWS:
                 {"code": code, "reason": reason, "exc": str(err)},
             ),
         )
-        if not self._is_v2_mode() and self.call and self.call.is_connected():
-            await self.send_disconnect(
-                "error", info=f"Genesys WS ConnectionClosedError: {err}"
-            )
 
     async def _teardown_v2_drop(self) -> None:
         """Cancels any in-flight setup task then runs v2 drop hangup."""
@@ -318,14 +307,7 @@ class GenesysWS:
                 extra=self._log_extra("genesys_abrupt_teardown"),
             )
             self.disconnect_initiated = True
-            coro = (
-                self._teardown_v2_drop()
-                if self._is_v2_mode()
-                else self.call.hangup()
-            )
-            self._teardown_task = _create_detached_task(coro)
-            return
-        if self._is_v2_mode() and self.call is not None:
+        if self.call is not None:
             self._teardown_task = _create_detached_task(
                 self._teardown_v2_drop()
             )
@@ -380,11 +362,10 @@ class GenesysWS:
     def _accept_inbound_frame(
         self, message_type: Any, data: Mapping[str, Any]
     ) -> bool:
-        """Validates session id binding in v2 mode and updates seq state."""
+        """Validates session id binding and updates sequence state."""
         msg_id = data.get("id")
         if (
-            self._is_v2_mode()
-            and self.client_session_id is not None
+            self.client_session_id is not None
             and msg_id != self.client_session_id
         ):
             self._handle_post_disconnect_text(message_type)
@@ -520,8 +501,7 @@ class GenesysWS:
         self, message_type: str, data: dict[str, Any], raw_bytes: int
     ) -> None:
         if (
-            self._is_v2_mode()
-            and self.disconnect_initiated
+            self.disconnect_initiated
             and not self.is_probe
             and message_type != "close"
         ):
@@ -708,9 +688,8 @@ class GenesysWS:
         return selected_media
 
     def _on_duplicate_open(self) -> None:
-        """Logs unexpected duplicate `open` in v2 mode without re-opening."""
-        if self._is_v2_mode():
-            self._handle_post_disconnect_text("open")
+        """Logs unexpected duplicate `open` without re-opening."""
+        self._handle_post_disconnect_text("open")
 
     async def _reject_open_while_draining(self) -> None:
         """Disconnects late `open` after SIGTERM with `INSTANCE_SHUTDOWN`."""
@@ -750,20 +729,17 @@ class GenesysWS:
     async def _route_open(
         self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
     ) -> None:
-        """Routes validated `open` to probe, v2 setup task, or legacy open."""
+        """Routes validated `open` to probe handling or the setup task."""
         if self.conversation_id == PROBE_CONVERSATION_ID:
             await self._finish_probe_open(parameters, selected_media)
             return
         if self._open_calls is not None:
             self._open_calls.register(self)
-        if self._is_v2_mode():
-            task = asyncio.create_task(
-                self._run_setup_task(parameters, selected_media)
-            )
-            task.add_done_callback(self._on_setup_task_done)
-            self._setup_task = task
-            return
-        await self._run_legacy_open(parameters, selected_media)
+        task = asyncio.create_task(
+            self._run_setup_task(parameters, selected_media)
+        )
+        task.add_done_callback(self._on_setup_task_done)
+        self._setup_task = task
 
     async def _finish_probe_open(
         self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
@@ -780,24 +756,7 @@ class GenesysWS:
         self._probe_opened_at = self._clock.now()
         if self._open_calls is not None:
             self._open_calls.unregister(self)
-        if self._is_v2_mode():
-            self._schedule_timed_close(TIMED_CLOSE_PROBE_S)
-
-    async def _run_legacy_open(
-        self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
-    ) -> None:
-        """Legacy open path retained until the v2 switchover."""
-        started = await self.call.start(
-            parameters.get("inputVariables"), self.conversation_id
-        )
-        self.conversation_id = self.call.genesys_conv_id
-        if not started:
-            return
-        logger.info(
-            "Genesys session opened", extra=self._log_extra("genesys_open")
-        )
-        self._log_custom_config(parameters.get("customConfig"))
-        await self._send_opened_frame(selected_media)
+        self._schedule_timed_close(TIMED_CLOSE_PROBE_S)
 
     async def send_opened(self) -> None:
         """Sends AudioHook `opened` echoing the negotiated `selected_media`."""
@@ -816,7 +775,7 @@ class GenesysWS:
             ),
         )
         await self.send_message(closed_message)
-        if self._is_v2_mode() and not self.is_probe:
+        if not self.is_probe:
             self._schedule_timed_close(TIMED_CLOSE_NORMAL_S)
 
     async def _send_opened_frame(
@@ -898,8 +857,11 @@ class GenesysWS:
         await self.send_closed()
         self._log_probe_call_end()
 
-    async def _on_close_v2(self) -> None:
-        """Routes v2 Genesys `close` so `CallSession` owns `closed`."""
+    async def _on_close(self) -> None:
+        logger.info(
+            "Received 'close' message from Genesys",
+            extra=self._log_extra("genesys_recv_closed"),
+        )
         self.disconnect_initiated = True
         if self.is_probe:
             await self._finish_probe_close()
@@ -907,27 +869,6 @@ class GenesysWS:
         await self._cancel_setup_task()
         if self.call is not None:
             await self.call.hangup(send_closed=True)
-
-    async def _on_close_legacy(self) -> None:
-        """Handles legacy Genesys `close` until v2 switchover."""
-        if self.is_probe:
-            await self._finish_probe_close()
-            return
-        await self.call.stop_audio()
-        if not self.disconnect_initiated:
-            self.disconnect_initiated = True
-            self._teardown_task = _create_detached_task(self.call.hangup())
-        await self.send_closed()
-
-    async def _on_close(self) -> None:
-        logger.info(
-            "Received 'close' message from Genesys",
-            extra=self._log_extra("genesys_recv_closed"),
-        )
-        if self._is_v2_mode():
-            await self._on_close_v2()
-            return
-        await self._on_close_legacy()
 
     @staticmethod
     def _build_disconnect_params(
@@ -948,19 +889,6 @@ class GenesysWS:
                 for key, value in output_variables.items()
             }
         return parameters
-
-    async def _close_legacy_call_for_disconnect(self) -> None:
-        if self.call is None or self._is_v2_mode():
-            return
-        logger.info(
-            "Stopping audio and clearing queues...",
-            extra=self._log_extra("genesys_disconnect_audio_drain"),
-        )
-        await self.call.close()
-        logger.info(
-            "Audio queues cleared and tasks cleaned up.",
-            extra=self._log_extra("genesys_disconnect_audio_drain"),
-        )
 
     def _claim_disconnect(
         self, output_variables: Mapping[str, Any] | None
@@ -1012,7 +940,6 @@ class GenesysWS:
             "disconnect",
             self._build_disconnect_params(reason, info, output_variables),
         )
-        await self._close_legacy_call_for_disconnect()
         logger.info(
             "Sending disconnect message to Genesys",
             extra=self._log_extra(
@@ -1021,7 +948,7 @@ class GenesysWS:
             ),
         )
         sent = await self.send_message(msg)
-        if self._is_v2_mode() and sent:
+        if sent:
             self._schedule_timed_close(TIMED_CLOSE_NORMAL_S)
         return sent
 
