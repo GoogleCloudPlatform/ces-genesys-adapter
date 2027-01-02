@@ -3006,3 +3006,180 @@ async def test_setup_open_failure_during_hangup_or_shutdown_no_steal(
         state=_S.CLOSED, end_n=1, open_n=1, aborts=1, unreg=1, timers=0, **extra
     )
     harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+async def _blocking_cancel_task(
+    gate: asyncio.Event, entered: asyncio.Event
+) -> None:
+    try:
+        await gate.wait()
+    except asyncio.CancelledError:
+        entered.set()
+        await gate.wait()
+        raise
+
+
+async def _run_skip_or_preempt_ending(cap: telemetry.LogCapture, mode: str):
+    if mode == "preempt":
+        return await _drive_preempt_ending(cap)
+    session, _, sock, _ = _build_session(setup_path=(_S.ACTIVE,))
+    aborts = _count_aborts(session)
+    session._claim_ending(
+        "backend_error" if mode == "backend_error" else "agent_end"
+    )
+    session._teardown.ending_drain_done = mode == "post_drain"
+    await asyncio.wait_for(session.shutdown_for_instance_stop(), 1.0)
+    return dict(
+        state=session.state,
+        disc_n=len(sock.messages("disconnect")),
+        end_n=sum(e.log_type == "call_end" for e in cap.events),
+        aborts=len(aborts),
+    )
+
+
+async def _finish_preempt_tasks(
+    session: call_session.CallSession,
+    gate: asyncio.Event,
+    clk: fake_clock.FakeClock,
+) -> None:
+    sd_t = asyncio.create_task(session.shutdown_for_instance_stop())
+    await _step_clk(clk, 0.2)
+    gate.set()
+    await _step_clk(clk, 1.0)
+    await asyncio.wait_for(sd_t, 1.0)
+
+
+def _prep_preempt_session(gate: asyncio.Event, entered: asyncio.Event) -> tuple[
+    call_session.CallSession,
+    genesys_ws.GenesysWS,
+    genesys_peer.FakeGenesysSocket,
+    fake_clock.FakeClock,
+]:
+    session, link, sock, clk = _build_session(setup_path=(_S.ACTIVE,))
+    session._backend._flags.v2_started = True
+    session.pacer.enqueue(b"\xff" * 1600)
+    session._silence_task = asyncio.create_task(
+        _blocking_cancel_task(gate, entered)
+    )
+    return session, link, sock, clk
+
+
+async def _drive_preempt_ending(cap: telemetry.LogCapture):
+    gate, entered = asyncio.Event(), asyncio.Event()
+    session, link, sock, clk = _prep_preempt_session(gate, entered)
+    aborts = _count_aborts(session)
+    end_t = asyncio.create_task(session._finish_agent_end_v2())
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    await _finish_preempt_tasks(session, gate, clk)
+    await asyncio.wait_for(end_t, 1.0)
+    link._cancel_timed_close()
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "aborts": len(aborts),
+        "audio_bytes": sock.audio_bytes(),
+        "pacer_drained": any(
+            e.log_type == "pacer_playback_drained" for e in cap.events
+        ),
+    }
+
+
+_ENDING_SKIP_PREEMPT_CASES = [
+    ("backend_error", dict(state=_S.ENDING, disc_n=0, end_n=0, aborts=0)),
+    ("post_drain", dict(state=_S.ENDING, disc_n=0, end_n=0, aborts=0)),
+    (
+        "preempt",
+        dict(
+            state=_S.CLOSED,
+            disc_n=1,
+            disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+            end_n=1,
+            end_cause="instance_shutdown",
+            end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+            aborts=1,
+            audio_bytes=0,
+            pacer_drained=False,
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("mode", "want"), _ENDING_SKIP_PREEMPT_CASES)
+@pytest.mark.asyncio
+async def test_shutdown_skips_backend_error_and_preempts_drainable(
+    log_capture, mode, want
+):
+    """Shutdown skips backend_error/post-drain ENDING; preempts drainable."""
+    out = await asyncio.wait_for(
+        _run_skip_or_preempt_ending(log_capture, mode), timeout=3.0
+    )
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+async def _start_end_racer(
+    h: harness.AdapterTestHarness, gws: genesys_ws.GenesysWS, racer: str
+) -> asyncio.Task[object] | None:
+    if racer == "hangup":
+        return asyncio.create_task(gws.call.hangup(send_closed=True))
+    ces = h.ces_server.connections[0]
+    await ces.send_audio(4000)
+    await h.wait_until(h.genesys_send_paused.is_set)
+    if racer == "agent_end":
+        await ces.send({"sessionOutput": {"endSession": {}}})
+    else:
+        await h.clock.advance(3540.0)
+    await h.wait_until(lambda: gws.call.state is _S.ENDING)
+    return None
+
+
+def _build_race_harness(
+    monkeypatch: pytest.MonkeyPatch, racer: str
+) -> harness.AdapterTestHarness:
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    monkeypatch.setattr(pacer, "_QUEUE_GET_TIMEOUT_S", 0.001)
+    h = harness.AdapterTestHarness.ces_default()
+    if racer != "hangup":
+        h.with_slow_genesys_send("audio")
+    return h
+
+
+async def _run_shutdown_vs_end_race(
+    monkeypatch: pytest.MonkeyPatch, racer: str
+):
+    async with _build_race_harness(monkeypatch, racer) as h:
+        gws, _ = await _open_harness_call(h)
+        t1 = await _start_end_racer(h, gws, racer)
+        t2 = asyncio.create_task(gws.call.shutdown_for_instance_stop())
+        await _step_clk(h.clock, 0.0, 0.0, 1.0)
+        h.release_genesys_send()
+        tasks = [t2, t1] if t1 is not None else [t2]
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=2.0
+        )
+        out = h.call_outcome()
+        keys = ("end_n", "end_cause", "end_sys_error", "disc_vars", "closed")
+        return {
+            **{k: out[k] for k in keys},
+            "state": gws.call.state,
+            "disc_n": len(h.genesys.messages("disconnect")),
+            "unreg": h.open_calls.unregisters,
+        }
+
+
+_SHUTDOWN_RACE_CASES = [
+    ("hangup", {**_HANGUP_END, "closed": 1}),
+    ("agent_end", {**_SHUTDOWN_END, "closed": 0}),
+    ("duration_limit", {**_SHUTDOWN_END, "closed": 0}),
+]
+
+
+@pytest.mark.parametrize(("racer", "extra"), _SHUTDOWN_RACE_CASES)
+@pytest.mark.asyncio
+async def test_concurrent_shutdown_and_end_race_emits_exact_single_call_end(
+    monkeypatch, racer, extra
+):
+    """Concurrent shutdown and end race yields one exact deterministic end."""
+    out = await asyncio.wait_for(
+        _run_shutdown_vs_end_race(monkeypatch, racer), timeout=5.0
+    )
+    want = {"state": _S.CLOSED, "end_n": 1, "unreg": 1, **extra}
+    harness.verify_contract_terms(out, expected=want)
