@@ -34,7 +34,9 @@ from src import detached_tasks
 from src import genesys_ws
 from src import health
 from src import main
+from src import pacer
 from src import shutdown
+from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
 from tests.fakes import clock as fake_clock
@@ -1305,3 +1307,345 @@ async def test_stalled_genesys_barge_in_drops_within_bound_and_keeps_listening(
     )
     verify_contract_terms(result, expected=want, logs=cap)
     verify_log_absent(cap, text="Traceback")
+
+
+async def _run_precall_shutdown_noop() -> dict[str, Any]:
+    pre_sock = genesys_peer.FakeGenesysSocket()
+    pre_gws = genesys_ws.GenesysWS(pre_sock, "pre-call")
+    await asyncio.wait_for(pre_gws.shutdown_for_instance_stop(), timeout=1.0)
+    return dict(precall_sent=len(pre_sock.sent))
+
+
+async def _run_probe_shutdown_no_disconnect() -> dict[str, Any]:
+    async with harness.AdapterTestHarness.probe_call() as h:
+        await h.start_v2()
+        await h.exchange(
+            harness.open_frame(conv_id=genesys_ws.PROBE_CONVERSATION_ID),
+            until="opened",
+        )
+        summary, completed = await h.drain_instance()
+        return dict(
+            open_calls_seen=summary.open_calls_count,
+            probe_disconnects=len(h.genesys.messages("disconnect")),
+            draining=h.health.is_draining,
+            completed=completed,
+        )
+
+
+async def _drive_late_open_mode(
+    h: harness.AdapterTestHarness, gws: genesys_ws.GenesysWS, mode: str
+) -> None:
+    if mode == "normal":
+        await h.exchange(harness.open_frame(), until="disconnect")
+        await h.exchange(harness.close_frame(), until="closed")
+        return
+    h.genesys.push(harness.open_frame())
+    await asyncio.wait_for(h.genesys_send_paused.wait(), timeout=2.0)
+    if mode == "cancel_during_send":
+        await h.cancel_connection()
+        return
+    await asyncio.wait_for(gws.call.hangup(send_closed=True), timeout=1.0)
+    h.release_genesys_send()
+    await h.wait_until(lambda: h.call_outcome()["end_n"] == 1)
+
+
+async def _run_late_open_while_draining(mode: str) -> dict[str, Any]:
+    h = harness.AdapterTestHarness.draining_instance()
+    if mode != "normal":
+        h.with_slow_genesys_send("disconnect")
+    async with h:
+        gws = await h.start_v2()
+        await _drive_late_open_mode(h, gws, mode)
+        out = h.call_outcome()
+        return dict(
+            connect_calls=h.connect_calls,
+            ces_aborts=h.ces_aborts,
+            open_calls=h.open_calls.count,
+            disc_reason=out["disc_reason"],
+            disc_vars=out["disc_vars"],
+            closed=out["closed"],
+            end_n=out["end_n"],
+            end_cause=out["end_cause"],
+            end_sys_error=out["end_sys_error"],
+            final_state=gws.call.state.value if gws.call else None,
+        )
+
+
+async def _run_two_active_calls_drain() -> dict[str, Any]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        await h.start_v2()
+        await h.exchange(harness.open_frame(conv_id="conv-1"), until="opened")
+        peer = await h.start_concurrent_call("adapter-2")
+        peer.genesys.push(harness.open_frame(conv_id="conv-2"))
+        await h.wait_until(lambda: bool(peer.genesys.messages("opened")))
+        drain_out = await h.drain_instance()
+        return _two_call_drain_summary(h, peer, drain_out)
+
+
+def _two_call_drain_summary(
+    h: harness.AdapterTestHarness,
+    peer: harness.PeerCall,
+    drain_out: tuple[shutdown.ShutdownSummary, list[int]],
+) -> dict[str, Any]:
+    summary, completed = drain_out
+    ends = [
+        (e.record.get("cause"), e.record.get("sys_error"))
+        for e in h.logs.events
+        if e.log_type == "call_end"
+    ]
+    readiness = [
+        (e.level, e.record.get("ready"), e.record.get("unhealthy_reason"))
+        for e in h.logs.events
+        if e.log_type == "readiness_change"
+    ]
+    discs = [
+        s.messages("disconnect")[0]["parameters"]["outputVariables"]
+        for s in (h.genesys, peer.genesys)
+    ]
+    return dict(
+        draining=h.health.is_draining,
+        readiness=readiness,
+        open_calls_seen=summary.open_calls_count,
+        open_calls_after=h.open_calls.count,
+        open_ces_sockets=h.ces_server.open_socket_count,
+        elapsed_s=round(summary.elapsed_s, 1),
+        discs=discs,
+        closed_before_disc=len(h.genesys.closed_codes)
+        + len(peer.genesys.closed_codes),
+        ends=ends,
+        ces_aborts=h.ces_aborts,
+        completed=completed,
+    )
+
+
+async def _run_sigterm_during_opening() -> dict[str, Any]:
+    cfg = harness.HarnessConfig(connect_fault="stall_config")
+    async with harness.AdapterTestHarness.ces_default(cfg) as h:
+        gws = await h.start_v2()
+        h.genesys.push(harness.open_frame())
+        await asyncio.wait_for(h.config_stalled.wait(), timeout=2.0)
+        setup_task = gws._setup_task
+        summary, completed = await h.drain_instance()
+        out = h.call_outcome()
+        return dict(
+            opened=out["opened"],
+            setup_cancelled=setup_task is not None and setup_task.cancelled(),
+            ces_aborts=h.ces_aborts,
+            disc_vars=out["disc_vars"],
+            end_cause=out["end_cause"],
+            end_sys_error=out["end_sys_error"],
+            open_calls_after=h.open_calls.count,
+            open_ces_sockets=h.ces_server.open_socket_count,
+            completed=completed,
+            open_calls_seen=summary.open_calls_count,
+        )
+
+
+async def _run_sigterm_during_rolling() -> dict[str, Any]:
+    async with harness.AdapterTestHarness.ces_default() as h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        await h.trigger_goaway(0)
+        await h.wait_until(
+            lambda: len(h.ces_server.connections) >= 2
+            and gws.call.state is call_session.CallState.ROLLING
+        )
+        _, completed = await h.drain_instance()
+        out = h.call_outcome()
+        cancelled = any(
+            e.log_type == "ces_goaway_rollover"
+            and e.record.get("outcome") == "cancelled"
+            for e in h.logs.events
+        )
+        return dict(
+            rollover_cancelled=cancelled,
+            disc_vars=out["disc_vars"],
+            end_cause=out["end_cause"],
+            end_sys_error=out["end_sys_error"],
+            aborted_both=h.ces_aborts >= 2,
+            open_ces_sockets=h.ces_server.open_socket_count,
+            open_calls_after=h.open_calls.count,
+            completed=completed,
+        )
+
+
+async def _send_agent_audio_and_end(
+    ces: ces_server.FakeCesConnection,
+) -> None:
+    await ces.send_audio(4000)
+    await ces.send(
+        {"sessionOutput": {"endSession": {"params": {"agent_k": "v"}}}}
+    )
+
+
+async def _run_sigterm_during_ending_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    monkeypatch.setattr(pacer, "SEND_INTERVAL_S", 0.0)
+    h = harness.AdapterTestHarness.ces_default().with_slow_genesys_send("audio")
+    async with h:
+        gws = await h.start_v2()
+        await h.exchange(harness.open_frame(), until="opened")
+        await _send_agent_audio_and_end(h.ces_server.connections[0])
+        await h.wait_until(
+            lambda: gws.call.state is call_session.CallState.ENDING
+            and h.genesys_send_paused.is_set()
+        )
+        _, completed = await h.drain_instance()
+        out = h.call_outcome()
+        return dict(
+            disc_vars=out["disc_vars"],
+            end_cause=out["end_cause"],
+            end_sys_error=out["end_sys_error"],
+            open_calls_after=h.open_calls.count,
+            open_ces_sockets=h.ces_server.open_socket_count,
+            completed=completed,
+        )
+
+
+@pytest.mark.parametrize(
+    ("runner", "want"),
+    [
+        (_run_precall_shutdown_noop, dict(precall_sent=0)),
+        (
+            _run_probe_shutdown_no_disconnect,
+            dict(
+                open_calls_seen=0,
+                probe_disconnects=0,
+                draining=True,
+                completed=[signal.SIGTERM],
+            ),
+        ),
+    ],
+    ids=["precall_noop", "probe_opened"],
+)
+@pytest.mark.asyncio
+async def test_sigterm_after_probe_opened_sends_no_shutdown_disconnect(
+    runner, want
+):
+    """Probe unregisters after opened; pre-call shutdown is a safe no-op."""
+    result = await asyncio.wait_for(runner(), timeout=5.0)
+    verify_contract_terms(result, expected=want)
+
+
+_LATE_OPEN_CASES = [
+    (
+        "normal",
+        dict(
+            disc_reason="completed",
+            disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+            closed=1,
+        ),
+    ),
+    (
+        "cancel_during_send",
+        dict(disc_reason=None, disc_vars=None, closed=0),
+    ),
+    (
+        "close_during_send",
+        dict(
+            disc_reason="completed",
+            disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+            closed=1,
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("mode", "extra"), _LATE_OPEN_CASES)
+@pytest.mark.asyncio
+async def test_late_open_after_sigterm_sends_instance_shutdown_no_backend(
+    mode, extra
+):
+    """Late open while draining rejects with INSTANCE_SHUTDOWN and no CES."""
+    result = await asyncio.wait_for(
+        _run_late_open_while_draining(mode), timeout=5.0
+    )
+    want = dict(
+        connect_calls=0,
+        ces_aborts=0,
+        open_calls=0,
+        end_n=1,
+        end_cause="instance_shutdown",
+        end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        final_state="closed",
+        **extra,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_drains_active_calls_with_instance_shutdown():
+    """SIGTERM flips readiness 503 and drains active calls in one shared 1 s."""
+    result = await _run_two_active_calls_drain()
+    sd_var = {"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN}
+    want = dict(
+        draining=True,
+        readiness=[("WARNING", False, "container_draining")],
+        open_calls_seen=2,
+        open_calls_after=0,
+        open_ces_sockets=0,
+        elapsed_s=1.0,
+        discs=[sd_var, sd_var],
+        closed_before_disc=0,
+        ends=[
+            ("instance_shutdown", base.SYS_ERROR_INSTANCE_SHUTDOWN),
+            ("instance_shutdown", base.SYS_ERROR_INSTANCE_SHUTDOWN),
+        ],
+        ces_aborts=2,
+        completed=[signal.SIGTERM],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_during_opening_cancels_setup_sends_shutdown_no_opened():
+    """SIGTERM during setup cancels setup, aborts CES, and skips opened."""
+    result = await _run_sigterm_during_opening()
+    want = dict(
+        opened=0,
+        setup_cancelled=True,
+        ces_aborts=1,
+        disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        end_cause="instance_shutdown",
+        end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        open_calls_after=0,
+        open_ces_sockets=0,
+        completed=[signal.SIGTERM],
+        open_calls_seen=1,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_during_rolling_cancels_rollover_aborts_both_sockets():
+    """SIGTERM while ROLLING cancels rollover and aborts both CES sockets."""
+    result = await _run_sigterm_during_rolling()
+    want = dict(
+        rollover_cancelled=True,
+        disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        end_cause="instance_shutdown",
+        end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        aborted_both=True,
+        open_ces_sockets=0,
+        open_calls_after=0,
+        completed=[signal.SIGTERM],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_during_ending_drain_stops_drain_sends_shutdown(
+    monkeypatch,
+):
+    """SIGTERM during ENDING drain stops drain and drops agent variables."""
+    result = await _run_sigterm_during_ending_drain(monkeypatch)
+    want = dict(
+        disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        end_cause="instance_shutdown",
+        end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        open_calls_after=0,
+        open_ces_sockets=0,
+        completed=[signal.SIGTERM],
+    )
+    verify_contract_terms(result, expected=want)

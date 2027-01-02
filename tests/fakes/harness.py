@@ -20,6 +20,7 @@ from collections.abc import Mapping, Sequence
 import contextlib
 import dataclasses
 import json
+import signal
 from typing import Any, TextIO
 
 import websockets
@@ -29,6 +30,7 @@ from websockets import http11 as ws_http11
 from src import detached_tasks as dt_lib
 from src import genesys_ws
 from src import health
+from src import shutdown
 from src.backends import ces_websocket
 from tests.fakes.ces_server import CesScript
 from tests.fakes.ces_server import FakeCesAuthClient
@@ -184,6 +186,10 @@ class _OpenCallCounter:
     def count(self) -> int:
         return len(self._calls)
 
+    def snapshot(self) -> list[genesys_ws.GenesysWS]:
+        """Returns a shallow snapshot of tracked calls for shutdown drain."""
+        return list(self._calls)
+
 
 class AdapterTestHarness:
     """Coordinates fakes, health metrics, log capture, and step contracts."""
@@ -213,6 +219,7 @@ class AdapterTestHarness:
         self._tracker_full_cap: int | None = None
         self._tracker_gate = asyncio.Event()
         self.tracker: dt_lib.DetachedTaskTracker | None = None
+        self.detached_tasks: dt_lib.DetachedTaskTracker | None = None
         self.connect_calls = 0
         self.ces_aborts = 0
         self.aborted_before_closed = False
@@ -241,6 +248,13 @@ class AdapterTestHarness:
         """Builds the AudioHook null-UUID connection probe preset."""
         return cls("probe_call", config)
 
+    @classmethod
+    def draining_instance(
+        cls, config: HarnessConfig | None = None
+    ) -> "AdapterTestHarness":
+        """Builds the preset with the instance already marked draining."""
+        return cls("draining_instance", config)
+
     def _build_genesys_deps(
         self, *, connect=None, auth=None, tracker=None
     ) -> genesys_ws.GenesysDeps:
@@ -249,11 +263,13 @@ class AdapterTestHarness:
             auth_client=auth or FakeCesAuthClient(),
             clock=self.clock,
         )
-        detached = (
-            tracker
-            or self.tracker
-            or dt_lib.DetachedTaskTracker(clock=self.clock)
-        )
+        if self.detached_tasks is None:
+            self.detached_tasks = (
+                tracker
+                or self.tracker
+                or dt_lib.DetachedTaskTracker(clock=self.clock)
+            )
+        detached = tracker or self.detached_tasks
         url = self.ces_server.base_url
 
         def make_backend(log_extra):
@@ -266,6 +282,7 @@ class AdapterTestHarness:
             detached_tasks=detached,
             open_calls=self.open_calls,
             clock=self.clock,
+            is_draining=lambda: self.health.is_draining,
         )
 
     async def start_v2(
@@ -321,6 +338,45 @@ class AdapterTestHarness:
         task = self._tasks[-1]
         task.cancel()
         await asyncio.wait((task,))
+
+    def _build_drain_task(
+        self, completed: list[int]
+    ) -> asyncio.Task[shutdown.ShutdownSummary]:
+        tracker = (
+            self.detached_tasks
+            or self.tracker
+            or dt_lib.DetachedTaskTracker(clock=self.clock)
+        )
+        deps = shutdown.ShutdownDeps(
+            open_calls=self.open_calls,
+            detached_tasks=tracker,
+            on_draining=self.health.set_draining,
+            on_complete=completed.append,
+            clock=self.clock,
+        )
+        return asyncio.create_task(
+            shutdown.ShutdownCoordinator(deps).drain(signal.SIGTERM)
+        )
+
+    async def drain_instance(
+        self, *, advance_s: float = 1.0
+    ) -> tuple[shutdown.ShutdownSummary, list[int]]:
+        """Drains open calls via `ShutdownCoordinator` on the fake clock."""
+        self._require_entered()
+        completed, n_calls = [], self.open_calls.count
+        seq_before = self.clock.next_seq
+        task = self._build_drain_task(completed)
+        if advance_s > 0.0 and n_calls > 0:
+            target = self.clock.now() + advance_s
+            await self.wait_until(
+                lambda: task.done()
+                or self.clock.timers_at(target, min_seq=seq_before) >= n_calls,
+                step_s=0.0,
+            )
+            if not task.done():
+                await self.clock.advance(advance_s)
+        await self.wait_until(task.done, step_s=0.0)
+        return await asyncio.wait_for(task, timeout=1.0), completed
 
     def with_log_sink(self, sink: TextIO) -> "AdapterTestHarness":
         """Configures the failure-dump output stream during arrange."""
@@ -497,6 +553,8 @@ class AdapterTestHarness:
     async def __aenter__(self) -> "AdapterTestHarness":
         self.logs.attach()
         self._entered = True
+        if self.preset_name == "draining_instance":
+            self.health.set_draining()
         if self._tracker_full_cap is not None:
             self.tracker = dt_lib.DetachedTaskTracker(
                 cap=self._tracker_full_cap, clock=self.clock

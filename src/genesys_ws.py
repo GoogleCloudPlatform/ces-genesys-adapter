@@ -241,6 +241,12 @@ class GenesysWS:
             self, self.adapter_session_id, deps=cdeps
         )
 
+    async def shutdown_for_instance_stop(self) -> None:
+        """Drains this connection for instance stop; no-op before call build."""
+        if self.call is None:
+            return
+        await self.call.shutdown_for_instance_stop()
+
     async def handle_connection(self) -> None:
         """Reads Genesys messages until the connection ends."""
         self.call = self._build_call_session()
@@ -699,12 +705,22 @@ class GenesysWS:
         if self._is_v2_mode():
             self._handle_post_disconnect_text("open")
 
-    async def _on_open(self, parameters: Mapping[str, Any]) -> None:
-        """Orchestrates AudioHook `open`: dedup, media, probe, or setup."""
-        if self._open_received:
-            self._on_duplicate_open()
+    async def _reject_open_while_draining(self) -> None:
+        """Disconnects late `open` after SIGTERM with `INSTANCE_SHUTDOWN`."""
+        if self.call is None or not self.call.close_rejected_open():
             return
-        self._open_received = True
+        try:
+            await self.send_disconnect(
+                "completed",
+                output_variables={
+                    "SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN
+                },
+            )
+        finally:
+            self.call.emit_rejected_open_end()
+
+    async def _accept_open(self, parameters: Mapping[str, Any]) -> None:
+        """Selects media for a non-draining `open` and routes to probe/setup."""
         self.conversation_id = parameters.get("conversationId")
         selected_media = self._select_offered_media(parameters)
         if not selected_media:
@@ -712,6 +728,17 @@ class GenesysWS:
             return
         self._selected_media = selected_media
         await self._route_open(parameters, selected_media)
+
+    async def _on_open(self, parameters: Mapping[str, Any]) -> None:
+        """Orchestrates AudioHook `open`: dedup, drain, media, probe, setup."""
+        if self._open_received:
+            self._on_duplicate_open()
+            return
+        self._open_received = True
+        if self._is_draining():
+            await self._reject_open_while_draining()
+            return
+        await self._accept_open(parameters)
 
     async def _route_open(
         self, parameters: Mapping[str, Any], selected_media: Mapping[str, Any]
