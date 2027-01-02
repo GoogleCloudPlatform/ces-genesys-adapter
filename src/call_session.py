@@ -49,6 +49,14 @@ PLAYBACK_DRAIN_CAP_S = 1.5
 # Fixed maximum call duration before clean forced disconnect (under 3,600 s).
 CALL_DURATION_LIMIT_S = 3540.0
 ROLLOVER_VETO_WINDOW_S = 30.0
+# Bounded send timeout for `INSTANCE_SHUTDOWN` disconnect frame.
+SHUTDOWN_DISCONNECT_SEND_TIMEOUT_S = 0.5
+# Bounded wait for Genesys `close` during graceful instance shutdown.
+SHUTDOWN_CLOSE_WAIT_S = 1.0
+# Bounded `backend.abort()` grace during shutdown (under cancel-unwind cap).
+SHUTDOWN_ABORT_TIMEOUT_S = 0.2
+# Bounded wait for cancelled call tasks to unwind before the owed disconnect.
+SHUTDOWN_TASK_UNWIND_S = 0.2
 _MAX_LOGGED_DROPPED_KEYS = 64
 _MAX_LOGGED_KEY_LEN = 128
 
