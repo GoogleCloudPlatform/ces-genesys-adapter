@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Container liveness and readiness probes with rolling metrics."""
+
 import asyncio
 from collections import deque
 import logging
-import signal
 import time
 from typing import Dict, Tuple
 
@@ -37,7 +38,7 @@ class RollingMetrics:
 
     def __init__(self, window_seconds: int = 60):
         self.window_seconds = window_seconds
-        self.events = deque()  # Stores tuples of (timestamp, is_error, latency_ms)
+        self.events = deque()  # (timestamp, is_error, latency_ms)
 
     def add_event(self, is_error: bool, latency_ms: float):
         now = time.monotonic()
@@ -77,29 +78,23 @@ class RollingMetrics:
 
 
 class HealthChecker:
+    """Evaluates liveness, readiness, and container draining state."""
+
     def __init__(self):
         self.is_draining = False
         self.ces_metrics = RollingMetrics(window_seconds=HEALTH_WINDOW_SECONDS)
-        self.genesys_metrics = RollingMetrics(window_seconds=HEALTH_WINDOW_SECONDS)
+        self.genesys_metrics = RollingMetrics(
+            window_seconds=HEALTH_WINDOW_SECONDS
+        )
 
-    def set_draining(self, *args):
+    def set_draining(self, *args) -> None:
+        """Marks container as draining."""
+        del args
         logger.info(
             "SIGTERM/SIGINT received. Marking container as draining.",
             extra={"log_type": "shutdown"},
         )
         self.is_draining = True
-
-    def register_signal_handlers(self, loop=None):
-        if loop is None:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-        try:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                loop.add_signal_handler(sig, self.set_draining)
-        except (NotImplementedError, RuntimeError):
-            pass
 
     def record_ces_event(self, latency_ms: float, is_error: bool = False):
         self.ces_metrics.add_event(is_error=is_error, latency_ms=latency_ms)
@@ -115,9 +110,11 @@ class HealthChecker:
 
     async def check_auth_health(self) -> bool:
         try:
-            token = await asyncio.wait_for(auth_provider.get_token(), timeout=2.0)
+            token = await asyncio.wait_for(
+                auth_provider.get_token(), timeout=2.0
+            )
             return bool(token)
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught
             return False
 
     async def evaluate_liveness(self) -> Tuple[bool, Dict]:
@@ -136,7 +133,9 @@ class HealthChecker:
             return False, stats
 
         if not loop_ok:
-            stats["unhealthy_reason"] = f"event_loop_lag_exceeded_{loop_lag_ms}ms"
+            stats["unhealthy_reason"] = (
+                f"event_loop_lag_exceeded_{loop_lag_ms}ms"
+            )
             return False, stats
 
         if not auth_ok:
@@ -147,24 +146,28 @@ class HealthChecker:
 
     async def evaluate_readiness(self) -> Tuple[bool, Dict]:
         is_live, stats = await self.evaluate_liveness()
-        
+
         ces_stats = self.ces_metrics.get_stats()
         genesys_stats = self.genesys_metrics.get_stats()
-        
+
         stats["ces_metrics"] = ces_stats
         stats["genesys_metrics"] = genesys_stats
-        
+
         if not is_live:
             return False, stats
 
         # Evaluate CES metrics against thresholds if we have enough samples
         if ces_stats["sample_count"] >= HEALTH_MIN_SAMPLES:
             if ces_stats["avg_latency_ms"] > MAX_CES_AVG_LATENCY_MS:
-                stats["unhealthy_reason"] = f"ces_latency_exceeded_{ces_stats['avg_latency_ms']}ms"
+                avg_ms = ces_stats["avg_latency_ms"]
+                stats["unhealthy_reason"] = f"ces_latency_exceeded_{avg_ms}ms"
                 return False, stats
-            
+
             if ces_stats["error_rate_pct"] > MAX_CES_ERROR_RATE_PCT:
-                stats["unhealthy_reason"] = f"ces_error_rate_exceeded_{ces_stats['error_rate_pct']}%"
+                err_pct = ces_stats["error_rate_pct"]
+                stats["unhealthy_reason"] = (
+                    f"ces_error_rate_exceeded_{err_pct}%"
+                )
                 return False, stats
 
         return True, stats

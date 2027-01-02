@@ -14,16 +14,26 @@
 
 """Tests for the FastAPI adapter, Genesys close handling and auth logging."""
 
+import asyncio
 import dataclasses
+import signal
+from typing import Any
 import unittest
 from unittest import mock
 
+from fastapi import FastAPI
+import pytest
+import uvicorn
 import websockets
 
 from src import auth
+from src import detached_tasks
 from src import genesys_ws
+from src import health
 from src import main
 from src import settings as settings_lib
+from src import shutdown
+from tests.fakes.harness import verify_contract_terms
 
 
 def _disconnect_message(code: int, reason: str) -> dict[str, object]:
@@ -127,6 +137,248 @@ class SecretLoggingTest(unittest.TestCase):
         self.assertFalse(
             any("expected-api-key-987" in log for log in info_logs)
         )
+
+
+def _noop_handler(unused_signum: int, unused_frame: Any) -> None:
+    return None
+
+
+def _patch_signal_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[int, Any], dict[int, Any], list[tuple[int, Any]]]:
+    prior_calls: list[tuple[int, Any]] = []
+    priors = {
+        signal.SIGTERM: lambda s, f: prior_calls.append((s, f)),
+        signal.SIGINT: lambda s, f: prior_calls.append((s, f)),
+    }
+    table = dict(priors)
+    monkeypatch.setattr(signal, "getsignal", table.get)
+    monkeypatch.setattr(signal, "signal", table.__setitem__)
+    return table, priors, prior_calls
+
+
+def _setup_lifespan_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[int, Any], dict[int, Any], dict[str, Any]]:
+    table, priors, prior_calls = _patch_signal_table(monkeypatch)
+    loop_adds: list[Any] = []
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop, "add_signal_handler", lambda *a: loop_adds.append(a)
+    )
+    checker = health.HealthChecker()
+    monkeypatch.setattr(main, "health_checker", checker)
+    monkeypatch.setattr(auth.auth_provider, "initialize_adc", lambda: "proj-1")
+    ctx_map = dict(
+        checker=checker, loop_adds=loop_adds, prior_calls=prior_calls
+    )
+    return table, priors, ctx_map
+
+
+async def _trigger_term_and_wait(
+    test_app: FastAPI, installed_term: Any
+) -> None:
+    installed_term(signal.SIGTERM, None)
+    ready = asyncio.Event()
+    asyncio.get_running_loop().call_soon(ready.set)
+    await asyncio.wait_for(ready.wait(), timeout=1.0)
+    coord = test_app.state.shutdown_coordinator
+    assert coord.drain_task is not None
+    await asyncio.wait_for(coord.drain_task, timeout=1.0)
+
+
+async def _run_lifespan_signal_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    table, priors, ctx_map = _setup_lifespan_env(monkeypatch)
+    test_app = FastAPI()
+    async with main.lifespan(test_app):
+        installed_term = table[signal.SIGTERM]
+        await _trigger_term_and_wait(test_app, installed_term)
+        out = _snapshot_lifespan_state(
+            test_app,
+            ctx_map["checker"],
+            installed_term is not priors[signal.SIGTERM],
+        )
+    out["loop_adds"] = len(ctx_map["loop_adds"])
+    out["prior_calls"] = ctx_map["prior_calls"]
+    out["restored"] = table == priors
+    return out
+
+
+def _snapshot_lifespan_state(
+    test_app: FastAPI, checker: health.HealthChecker, term_replaced: bool
+) -> dict[str, Any]:
+    return dict(
+        term_replaced=term_replaced,
+        has_registry=isinstance(
+            test_app.state.open_calls, shutdown.OpenCallRegistry
+        ),
+        has_tracker=isinstance(
+            test_app.state.detached_tasks, detached_tasks.DetachedTaskTracker
+        ),
+        has_coord=isinstance(
+            test_app.state.shutdown_coordinator, shutdown.ShutdownCoordinator
+        ),
+        draining=checker.is_draining,
+    )
+
+
+def _run_main_uvicorn_check(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+    test_settings = dataclasses.replace(
+        settings_lib.settings,
+        genesys_api_key="k",
+        genesys_client_secret="s",
+        port=8080,
+    )
+    monkeypatch.setattr(main, "settings", test_settings)
+    monkeypatch.setattr(
+        uvicorn, "run", lambda app_str, **kw: captured.update(app=app_str, **kw)
+    )
+    main.main()
+    return captured
+
+
+def _make_recording_adc(
+    table: dict[int, Any],
+    priors: dict[int, Any],
+    recorded: list[bool],
+) -> Any:
+    def _record(*, fail: bool) -> str:
+        recorded.append(
+            all(table[sig] is not handler for sig, handler in priors.items())
+        )
+        if fail:
+            raise RuntimeError("adc-unavailable")
+        return "proj-1"
+
+    return _record
+
+
+async def _run_lifespan_restore_case(
+    monkeypatch: pytest.MonkeyPatch, adc_fails: bool
+) -> dict[str, Any]:
+    table, priors, _ = _patch_signal_table(monkeypatch)
+    monkeypatch.setattr(main, "health_checker", health.HealthChecker())
+    installed_during_adc: list[bool] = []
+    rec = _make_recording_adc(table, priors, installed_during_adc)
+    monkeypatch.setattr(
+        auth.auth_provider, "initialize_adc", lambda: rec(fail=adc_fails)
+    )
+    test_app, raised = FastAPI(), False
+    try:
+        async with main.lifespan(test_app):
+            pass
+    except RuntimeError:
+        raised = True
+    return dict(
+        raised=raised,
+        installed_both=installed_during_adc == [True],
+        restored_term=table[signal.SIGTERM] is priors[signal.SIGTERM],
+        restored_int=table[signal.SIGINT] is priors[signal.SIGINT],
+    )
+
+
+def _run_non_main_thread_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    calls: list[int] = []
+
+    def _fail_signal(sig: int, unused_handler: Any) -> None:
+        calls.append(sig)
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "signal", _fail_signal)
+    reg = main.install_signal_handlers(
+        shutdown.OpenCallRegistry(), detached_tasks.DetachedTaskTracker()
+    )
+    before_restore = len(calls)
+    reg.restore()
+    return dict(
+        has_coord=isinstance(reg.coordinator, shutdown.ShutdownCoordinator),
+        restore_calls=len(calls) - before_restore,
+    )
+
+
+def _run_idempotent_restore(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    table, priors, _ = _patch_signal_table(monkeypatch)
+    reg = main.install_signal_handlers(
+        shutdown.OpenCallRegistry(), detached_tasks.DetachedTaskTracker()
+    )
+    reg.restore()
+    after_first = table == priors
+    table[signal.SIGTERM] = _noop_handler
+    reg.restore()
+    return dict(
+        after_first=after_first,
+        kept_later=table[signal.SIGTERM] is _noop_handler,
+    )
+
+
+@pytest.mark.asyncio
+async def test_lifespan_installs_signal_via_signal_module(monkeypatch):
+    """Lifespan installs signal.signal handlers without add_signal_handler."""
+    result = await _run_lifespan_signal_check(monkeypatch)
+    want = dict(
+        term_replaced=True,
+        has_registry=True,
+        has_tracker=True,
+        has_coord=True,
+        draining=True,
+        loop_adds=0,
+        prior_calls=[(signal.SIGTERM, None)],
+        restored=True,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+def test_main_passes_budget_graceful_shutdown_timeout_to_uvicorn(monkeypatch):
+    """main() passes ShutdownBudget graceful_shutdown_timeout_s to uvicorn."""
+    result = _run_main_uvicorn_check(monkeypatch)
+    want = dict(
+        app="src.main:app",
+        host="0.0.0.0",
+        port=8080,
+        timeout_graceful_shutdown=(
+            shutdown.ShutdownBudget().graceful_shutdown_timeout_s
+        ),
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.parametrize("adc_fails", [False, True])
+@pytest.mark.asyncio
+async def test_lifespan_restores_signal_handlers_on_stop_and_adc_failure(
+    monkeypatch, adc_fails
+):
+    """Lifespan restores prior signal handlers on clean stop or ADC error."""
+    result = await _run_lifespan_restore_case(monkeypatch, adc_fails)
+    want = dict(
+        raised=adc_fails,
+        installed_both=True,
+        restored_term=True,
+        restored_int=True,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+def test_install_signal_handlers_handles_non_main_thread_value_error(
+    monkeypatch,
+):
+    """Non-main-thread install succeeds cleanly with a no-op restore."""
+    result = _run_non_main_thread_install(monkeypatch)
+    verify_contract_terms(
+        result, expected=dict(has_coord=True, restore_calls=0)
+    )
+
+
+def test_install_signal_handlers_restore_is_idempotent(monkeypatch):
+    """Second restore() call is a no-op and does not clobber later handlers."""
+    result = _run_idempotent_restore(monkeypatch)
+    verify_contract_terms(
+        result, expected=dict(after_first=True, kept_later=True)
+    )
 
 
 if __name__ == "__main__":
