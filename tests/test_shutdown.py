@@ -21,17 +21,25 @@ from collections.abc import Awaitable, Callable
 import dataclasses
 import math
 import signal
+import time
 from typing import Any
 
+from fastapi.websockets import WebSocketState
 import pytest
+from websockets import protocol as ws_protocol
 
 from src import auth
 from src import call_session
 from src import detached_tasks
+from src import genesys_ws
 from src import health
 from src import main
 from src import shutdown
+from src.backends import ces_websocket
+from tests.fakes import ces_server
 from tests.fakes import clock as fake_clock
+from tests.fakes import genesys_peer
+from tests.fakes import harness
 from tests.fakes import starlette_ws
 from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
@@ -1125,3 +1133,175 @@ async def test_reject_upgrade_validates_reason_before_closing():
     result = await _run_invalid_reject_reason()
     want = dict(raised=True, closed=[], warnings=0, errors=0)
     verify_contract_terms(result, expected=want)
+
+
+async def _exercise_genesys_send_timeouts() -> list[tuple[str | None, Any]]:
+    sock = genesys_peer.FakeGenesysSocket()
+    gws = genesys_ws.GenesysWS(sock, "adapter-1")
+    gws.client_session_id = "genesys-1"
+    gws._selected_media = {
+        "type": "audio",
+        "format": "PCMU",
+        "channels": ["external"],
+        "rate": 8000,
+    }
+    await gws.send_opened()
+    await gws.send_barge_in()
+    await gws.send_error_report("DTMF_FAILURE", "Failed to send DTMF")
+    await gws.send_closed()
+    await gws.send_disconnect("completed")
+    await gws.send_audio(b"\xff" * 160)
+    return sock.send_timeouts
+
+
+def _make_barge_in_script(
+    ws: starlette_ws.FakeStarletteWebSocket, ended: asyncio.Event
+):
+    async def _script(index: int, ces: ces_server.FakeCesConnection) -> None:
+        del index
+        await ces.wait_for(lambda m: "config" in m)
+        await ws.wait_frame("opened")
+        await ces.send({"interruptionSignal": {}})
+        await ces.send({"sessionOutput": {"endSession": {}}})
+        await ces.closed.wait()
+        ended.set()
+
+    return _script
+
+
+def _build_barge_in_gws(
+    adapter: main.FastApiWebSocketAdapter,
+    base_url: str,
+) -> tuple[
+    genesys_ws.GenesysWS,
+    shutdown.OpenCallRegistry,
+    detached_tasks.DetachedTaskTracker,
+]:
+    reg = shutdown.OpenCallRegistry()
+    tracker = detached_tasks.DetachedTaskTracker()
+    bdeps = ces_websocket.CesBackendDeps(
+        auth_client=ces_server.FakeCesAuthClient()
+    )
+    deps = genesys_ws.GenesysDeps(
+        backend_factory=lambda le: ces_websocket.CesWebSocketBackend(
+            le, base_url, deps=bdeps
+        ),
+        detached_tasks=tracker,
+        open_calls=reg,
+    )
+    return (
+        genesys_ws.GenesysWS(adapter, "adapter-barge-1", deps=deps),
+        reg,
+        tracker,
+    )
+
+
+async def _run_stalled_barge_in_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    monkeypatch.setattr(health, "health_checker", health.HealthChecker())
+    ended = asyncio.Event()
+    ws = starlette_ws.FakeStarletteWebSocket(
+        starlette_ws.StarletteWSConfig(
+            client_state=WebSocketState.CONNECTED, stall_on_frame="event"
+        )
+    )
+    adapter = main.FastApiWebSocketAdapter(ws)
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        async with ces_server.FakeCesServer(
+            _make_barge_in_script(ws, ended)
+        ) as srv:
+            result = await _drive_stalled_barge_in(
+                ws, adapter, (srv.base_url, ended)
+            )
+        return _merge_barge_in_logs(result, cap), cap
+    finally:
+        ws.disconnect_inbound()
+        cap.detach()
+
+
+async def _await_stalled_barge_in_elapsed(
+    ws: starlette_ws.FakeStarletteWebSocket, ended: asyncio.Event
+) -> float:
+    ws.push_text(harness.open_frame())
+    await asyncio.wait_for(ws.stall_started.wait(), timeout=2.0)
+    barge_in_started = time.monotonic()
+    await asyncio.wait_for(ended.wait(), timeout=2.0)
+    return time.monotonic() - barge_in_started
+
+
+async def _drive_stalled_barge_in(
+    ws: starlette_ws.FakeStarletteWebSocket,
+    adapter: main.FastApiWebSocketAdapter,
+    ces_ctx: tuple[str, asyncio.Event],
+) -> dict[str, Any]:
+    base_url, ended = ces_ctx
+    gws, reg, tracker = _build_barge_in_gws(adapter, base_url)
+    conn_task = asyncio.create_task(gws.handle_connection())
+    try:
+        elapsed_s = await _await_stalled_barge_in_elapsed(ws, ended)
+    finally:
+        ws.disconnect_inbound()
+        await asyncio.wait_for(conn_task, timeout=2.0)
+        await tracker.drain(2.0)
+    return dict(
+        bounded=elapsed_s < 0.75,
+        unregistered=reg.count == 0,
+        adapter_closed=adapter.state == ws_protocol.State.CLOSED,
+        final_state=gws.call.state.value if gws.call is not None else None,
+    )
+
+
+def _merge_barge_in_logs(
+    base_result: dict[str, Any], cap: telemetry.LogCapture
+) -> dict[str, Any]:
+    drops = [
+        (ev.level, ev.record.get("exc_type"))
+        for ev in cap.events
+        if ev.log_type == "genesys_send_dropped"
+    ]
+    ends = [
+        ev.record.get("cause") for ev in cap.events if ev.log_type == "call_end"
+    ]
+    error_logs = sum(1 for ev in cap.events if ev.level == "ERROR")
+    return {
+        **base_result,
+        "drops": drops,
+        "error_logs": error_logs,
+        "call_ends": ends,
+    }
+
+
+@pytest.mark.asyncio
+async def test_control_frames_use_half_second_bound_and_paced_audio_unbounded():
+    """Control-frame Genesys sends pass timeout_s=0.5; audio passes None."""
+    timeouts = await _exercise_genesys_send_timeouts()
+    want = [
+        ("opened", 0.5),
+        ("event", 0.5),
+        ("data", 0.5),
+        ("closed", 0.5),
+        ("disconnect", 0.5),
+        ("audio", None),
+    ]
+    verify_contract_terms(dict(timeouts=timeouts), expected=dict(timeouts=want))
+
+
+@pytest.mark.asyncio
+async def test_stalled_genesys_barge_in_drops_within_bound_and_keeps_listening(
+    monkeypatch,
+):
+    """Stalled barge-in drops within 0.5 s and listen task keeps reading."""
+    result, cap = await _run_stalled_barge_in_call(monkeypatch)
+    want = dict(
+        bounded=True,
+        unregistered=True,
+        adapter_closed=True,
+        drops=[("WARNING", "TimeoutError")],
+        error_logs=0,
+        call_ends=["agent_end"],
+        final_state="closed",
+    )
+    verify_contract_terms(result, expected=want, logs=cap)
+    verify_log_absent(cap, text="Traceback")

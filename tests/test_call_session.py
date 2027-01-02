@@ -494,8 +494,10 @@ def _send_error_summary(
 
 
 def _with_oserror_send(sock: genesys_peer.FakeGenesysSocket) -> None:
-    async def _fail_send(data: str | bytes) -> None:
-        del data
+    async def _fail_send(
+        data: str | bytes, *, timeout_s: float | None = None
+    ) -> None:
+        del data, timeout_s
         raise OSError(_CANARY)
 
     sock.send = _fail_send
@@ -640,11 +642,13 @@ async def _run_cancel_during_setup_failure(
     )
     orig_send = sock.send
 
-    async def slow_disconnect(data: str | bytes) -> None:
+    async def slow_disconnect(
+        data: str | bytes, *, timeout_s: float | None = None
+    ) -> None:
         if isinstance(data, str) and '"disconnect"' in data:
             in_disconnect.set()
             await release_disconnect.wait()
-        await orig_send(data)
+        await orig_send(data, timeout_s=timeout_s)
 
     sock.send = slow_disconnect
     start = (
@@ -1524,10 +1528,12 @@ async def _run_end_drain_discards_300_events(monkeypatch):
         gws, ces = await _open_harness_call(h)
         orig_send = h.genesys.send
 
-        async def gated_audio(data: str | bytes) -> None:
+        async def gated_audio(
+            data: str | bytes, *, timeout_s: float | None = None
+        ) -> None:
             if isinstance(data, bytes):
                 await sent_300.wait()
-            await orig_send(data)
+            await orig_send(data, timeout_s=timeout_s)
 
         h.genesys.send = gated_audio
         gws.call.pacer.enqueue(b"\x7f" * 4000)

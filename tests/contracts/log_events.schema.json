@@ -158,6 +158,10 @@
           "state": {"enum": ["opening", "active", "rolling", "ending", "hanging_up", "closed"]}
         }
       },
+      "genesys_send_dropped": {
+        "required": ["exc_type"],
+        "properties": {"exc_type": {"type": "string"}}
+      },
       "genesys_recv_error": {
         "required": ["code", "keys", "bytes"],
         "properties": {
