@@ -14,6 +14,8 @@
 
 """Unit and contract tests for graceful instance shutdown draining."""
 
+# pylint: disable=protected-access
+
 import asyncio
 from collections.abc import Awaitable, Callable
 import dataclasses
@@ -25,6 +27,7 @@ import pytest
 
 from src import call_session
 from src import detached_tasks
+from src import main
 from src import shutdown
 from tests.fakes import clock as fake_clock
 from tests.fakes import telemetry
@@ -744,3 +747,256 @@ async def test_duplicate_signals_ignored_during_drain_and_sigint_parity(
         forwarded=[first_sig],
     )
     verify_contract_terms(result, expected=want, logs=log_capture)
+
+
+def _raise_secret_signal_err() -> None:
+    raise RuntimeError("secret-saved-handler-text")
+
+
+def _saved_handler_input(
+    kind: str, called: list[tuple[int, Any]]
+) -> tuple[int, Any]:
+    handlers: dict[str, tuple[int, Any]] = {
+        "callable": (signal.SIGTERM, lambda s, f: called.append((s, f))),
+        "sig_dfl": (signal.SIGTERM, signal.SIG_DFL),
+        "sig_ign": (signal.SIGINT, signal.SIG_IGN),
+        "none": (signal.SIGINT, None),
+        "raising": (signal.SIGTERM, lambda s, f: _raise_secret_signal_err()),
+    }
+    return handlers[kind]
+
+
+def _run_saved_handler_case(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> tuple[dict[str, Any], telemetry.LogCapture]:
+    ops, called = [], []
+    monkeypatch.setattr(
+        signal, "signal", lambda s, h: ops.append(("signal", s, h))
+    )
+    monkeypatch.setattr(
+        signal, "raise_signal", lambda s: ops.append(("raise", s))
+    )
+    sig, handler = _saved_handler_input(kind, called)
+    cap = telemetry.LogCapture("src.main").attach()
+    try:
+        main._invoke_saved_signal_handler(sig, handler)
+        err_ev = _event_fields(cap, "shutdown")
+        return (
+            dict(
+                called=called,
+                ops=ops,
+                exc_type=err_ev.get("exc_type"),
+                err_level=err_ev.get("level"),
+            ),
+            cap,
+        )
+    finally:
+        cap.detach()
+
+
+@pytest.mark.parametrize(
+    ("kind", "want"),
+    [
+        (
+            "callable",
+            dict(
+                called=[(signal.SIGTERM, None)],
+                ops=[],
+                exc_type=None,
+                err_level=None,
+            ),
+        ),
+        (
+            "sig_dfl",
+            dict(
+                called=[],
+                ops=[
+                    ("signal", signal.SIGTERM, signal.SIG_DFL),
+                    ("raise", signal.SIGTERM),
+                ],
+                exc_type=None,
+                err_level=None,
+            ),
+        ),
+        (
+            "sig_ign",
+            dict(called=[], ops=[], exc_type=None, err_level=None),
+        ),
+        (
+            "none",
+            dict(called=[], ops=[], exc_type=None, err_level=None),
+        ),
+        (
+            "raising",
+            dict(
+                called=[],
+                ops=[],
+                exc_type="RuntimeError",
+                err_level="ERROR",
+            ),
+        ),
+    ],
+)
+def test_invoke_saved_signal_handler_handles_callable_dfl_ign_and_errors(
+    monkeypatch, kind, want
+):
+    """Saved handler forwards callable, restores SIG_DFL, ignores SIG_IGN."""
+    result, cap = _run_saved_handler_case(monkeypatch, kind)
+    verify_contract_terms(result, expected=want, logs=cap)
+    verify_log_absent(cap, text="secret-saved-handler-text")
+
+
+async def _sleep_and_mark(
+    clk: fake_clock.FakeClock, delay_s: float, out: list[str]
+) -> None:
+    await clk.sleep(delay_s)
+    out.append("detached_done")
+
+
+async def _bg_and_mark(
+    clk: fake_clock.FakeClock, delay_s: float, out: list[str]
+) -> None:
+    out.append("bg_start")
+    await clk.sleep(delay_s)
+    out.append("bg_done")
+
+
+async def _bg_uncooperative(
+    clk: fake_clock.FakeClock, out: list[str], unwind_s: float
+) -> None:
+    out.append("bg_start")
+    try:
+        await clk.sleep(20.0)
+    except asyncio.CancelledError:
+        await clk.sleep(unwind_s)
+        raise
+
+
+def _bg_opts(
+    order: list[str], bg_hook: Callable[[], Awaitable[None]]
+) -> _CoordOpts:
+    return _CoordOpts(
+        on_draining=lambda: order.append("draining"),
+        on_complete=lambda _s: order.append("complete"),
+        on_stop_auth_refresh=lambda: order.append("auth_stop"),
+        on_stop_background=bg_hook,
+    )
+
+
+async def _run_bg_within_budget() -> dict[str, Any]:
+    clk, order = fake_clock.FakeClock(), []
+    coord, tracker, _ = _make_coord(
+        clk, _bg_opts(order, lambda: _bg_and_mark(clk, 0.2, order))
+    )
+    tracker.try_submit(_sleep_and_mark(clk, 0.3, order), name="hangup_finish")
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 2, 0.3)
+    await _step(clk, 2, 0.2)
+    summary = await asyncio.wait_for(task, timeout=1.0)
+    return dict(
+        order=order,
+        elapsed_s=round(summary.elapsed_s, 2),
+        parked=coord.orphaned_task_count,
+        timers=clk.pending_timers,
+    )
+
+
+async def _run_bg_skipped_when_zero_remaining() -> dict[str, Any]:
+    clk, order, bg_calls = fake_clock.FakeClock(), [], []
+
+    def _bg_hook() -> Awaitable[None]:
+        bg_calls.append(1)
+        return _bg_and_mark(clk, 0.1, order)
+
+    coord, tracker, _ = _make_coord(clk, _bg_opts(order, _bg_hook))
+    gate = asyncio.Event()
+    tracker.try_submit(gate.wait(), name="hangup_finish")
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 1, 7.0)
+    summary = await asyncio.wait_for(task, timeout=1.0)
+    await _release_gates_and_drain((gate,), tracker)
+    return dict(
+        order=order,
+        bg_calls=len(bg_calls),
+        elapsed_s=summary.elapsed_s,
+        parked=coord.orphaned_task_count,
+        timers=clk.pending_timers,
+    )
+
+
+async def _run_bg_parked_on_timeout() -> dict[str, Any]:
+    clk, order = fake_clock.FakeClock(), []
+    coord, tracker, _ = _make_coord(
+        clk, _bg_opts(order, lambda: _bg_uncooperative(clk, order, 1.0))
+    )
+    tracker.try_submit(_sleep_and_mark(clk, 1.0, order), name="hangup_finish")
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 2, 1.0)
+    await _step(clk, 2, 6.0)
+    summary = await asyncio.wait_for(task, timeout=1.0)
+    parked = coord.orphaned_task_count
+    await clk.advance(1.0)
+    return dict(
+        order=order,
+        elapsed_s=summary.elapsed_s,
+        parked=parked,
+        after_unwind=coord.orphaned_task_count,
+        timers=clk.pending_timers,
+    )
+
+
+@pytest.mark.parametrize(
+    ("runner", "want"),
+    [
+        (
+            _run_bg_within_budget,
+            dict(
+                order=[
+                    "draining",
+                    "auth_stop",
+                    "detached_done",
+                    "bg_start",
+                    "bg_done",
+                    "complete",
+                ],
+                elapsed_s=0.5,
+                parked=0,
+                timers=0,
+            ),
+        ),
+        (
+            _run_bg_skipped_when_zero_remaining,
+            dict(
+                order=["draining", "auth_stop", "complete"],
+                bg_calls=0,
+                elapsed_s=7.0,
+                parked=0,
+                timers=0,
+            ),
+        ),
+        (
+            _run_bg_parked_on_timeout,
+            dict(
+                order=[
+                    "draining",
+                    "auth_stop",
+                    "detached_done",
+                    "bg_start",
+                    "complete",
+                ],
+                elapsed_s=7.0,
+                parked=1,
+                after_unwind=0,
+                timers=0,
+            ),
+        ),
+    ],
+    ids=["within_budget", "zero_remaining_skips_bg", "bg_timeout_parked"],
+)
+@pytest.mark.asyncio
+async def test_coordinator_runs_background_stop_hook_within_remaining_budget(
+    runner, want
+):
+    """Auth stop fires before detached drain; transport close fits budget."""
+    result = await asyncio.wait_for(runner(), timeout=5.0)
+    verify_contract_terms(result, expected=want)

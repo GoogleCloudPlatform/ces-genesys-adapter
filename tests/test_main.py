@@ -33,6 +33,7 @@ from src import health
 from src import main
 from src import settings as settings_lib
 from src import shutdown
+from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
 
 
@@ -379,6 +380,136 @@ def test_install_signal_handlers_restore_is_idempotent(monkeypatch):
     verify_contract_terms(
         result, expected=dict(after_first=True, kept_later=True)
     )
+
+
+def _readiness_events(
+    cap: telemetry.LogCapture,
+) -> list[tuple[str, Any, Any, Any]]:
+    return [
+        (
+            ev.level,
+            ev.record.get("ready"),
+            ev.record.get("unhealthy_reason"),
+            ev.record.get("connectivity_mode"),
+        )
+        for ev in cap.events
+        if ev.log_type == "readiness_change"
+    ]
+
+
+def _make_scripted_checker(
+    monkeypatch: pytest.MonkeyPatch,
+    lag_seq: list[tuple[bool, float]],
+    auth_seq: list[bool],
+) -> health.HealthChecker:
+    checker = health.HealthChecker()
+    lag_iter, auth_iter = iter(lag_seq), iter(auth_seq)
+
+    async def _next_lag() -> tuple[bool, float]:
+        return next(lag_iter)
+
+    async def _next_auth() -> bool:
+        return next(auth_iter)
+
+    monkeypatch.setattr(checker, "check_event_loop_lag", _next_lag)
+    monkeypatch.setattr(checker, "check_auth_health", _next_auth)
+    return checker
+
+
+def _record_high_latency(
+    checker: health.HealthChecker, latency_ms: float
+) -> None:
+    checker.ces_metrics.events.clear()
+    for _ in range(health.HEALTH_MIN_SAMPLES):
+        checker.record_ces_event(latency_ms=latency_ms, is_error=False)
+
+
+async def _drive_readiness_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, Any, Any, Any]]:
+    lags = [
+        (True, 1.0),
+        (False, 12.3),
+        (False, 45.6),
+        (False, 99.1),
+        (True, 1.0),
+        (True, 1.0),
+        (True, 1.0),
+        (True, 1.0),
+        (True, 1.0),
+    ]
+    auths = [True, True, True, True, False, True, True, True, True]
+    checker = _make_scripted_checker(monkeypatch, lags, auths)
+    cap = telemetry.LogCapture("src.health").attach()
+    try:
+        await _run_nine_probes(checker)
+        return _readiness_events(cap)
+    finally:
+        cap.detach()
+
+
+async def _run_nine_probes(checker: health.HealthChecker) -> None:
+    for _ in range(5):
+        await checker.evaluate_readiness()
+    _record_high_latency(checker, 2000.0)
+    await checker.evaluate_readiness()
+    _record_high_latency(checker, 2500.0)
+    await checker.evaluate_readiness()
+    checker.ces_metrics.events.clear()
+    await checker.evaluate_readiness()
+    await checker.evaluate_readiness()
+
+
+async def _drive_draining_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    checker = _make_scripted_checker(monkeypatch, [(True, 1.0)], [True])
+    cap = telemetry.LogCapture("src.health").attach()
+    try:
+        checker.set_draining()
+        checker.set_draining()
+        before_probe = _readiness_events(cap)
+        ready, stats = await checker.evaluate_readiness()
+        after_probe = _readiness_events(cap)
+    finally:
+        cap.detach()
+    return dict(
+        ready=ready,
+        reason=stats.get("unhealthy_reason"),
+        before_probe=before_probe,
+        after_probe=after_probe,
+    )
+
+
+@pytest.mark.asyncio
+async def test_readiness_change_dedupes_measured_lag_and_logs_recovery(
+    monkeypatch,
+):
+    """Logs once per unhealthy key, ignores trailing numbers, INFO recovers."""
+    events = await _drive_readiness_transitions(monkeypatch)
+    want = [
+        ("WARNING", False, "event_loop_lag_exceeded_12.3ms", "ces"),
+        ("WARNING", False, "auth_health_failed", "ces"),
+        ("WARNING", False, "ces_latency_exceeded_2000.0ms", "ces"),
+        ("INFO", True, None, "ces"),
+    ]
+    verify_contract_terms(dict(events=events), expected=dict(events=want))
+
+
+@pytest.mark.asyncio
+async def test_set_draining_emits_readiness_change_once_no_probe_repeat(
+    monkeypatch,
+):
+    """set_draining emits readiness_change once; follow-up probes skip it."""
+    result = await _drive_draining_readiness(monkeypatch)
+    ev = [("WARNING", False, "container_draining", "ces")]
+    want = dict(
+        ready=False,
+        reason="container_draining",
+        before_probe=ev,
+        after_probe=ev,
+    )
+    verify_contract_terms(result, expected=want)
 
 
 if __name__ == "__main__":

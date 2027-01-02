@@ -17,13 +17,17 @@
 import asyncio
 from collections import deque
 import logging
+import re
 import time
 from typing import Dict, Tuple
 
 from .auth import auth_provider
+from .backends import factory
 from .settings import settings
 
 logger = logging.getLogger(__name__)
+
+_TRAILING_NUMBER_RE = re.compile(r"_\d+(?:\.\d+)?(?:ms|%)$")
 
 # Configurable environment variable thresholds (see settings.py)
 HEALTH_WINDOW_SECONDS = settings.health_window_seconds
@@ -77,24 +81,68 @@ class RollingMetrics:
         }
 
 
+def _reason_key(unhealthy_reason: str | None) -> str | None:
+    """Strips a trailing measured number from an unhealthy reason."""
+    if unhealthy_reason is None:
+        return None
+    return _TRAILING_NUMBER_RE.sub("", unhealthy_reason)
+
+
+def _check_ces_thresholds(ces_stats: Dict[str, float]) -> str | None:
+    """Returns unhealthy reason when CES rolling metrics exceed limits."""
+    if ces_stats["sample_count"] < HEALTH_MIN_SAMPLES:
+        return None
+    if ces_stats["avg_latency_ms"] > MAX_CES_AVG_LATENCY_MS:
+        avg_ms = ces_stats["avg_latency_ms"]
+        return f"ces_latency_exceeded_{avg_ms}ms"
+    if ces_stats["error_rate_pct"] > MAX_CES_ERROR_RATE_PCT:
+        err_pct = ces_stats["error_rate_pct"]
+        return f"ces_error_rate_exceeded_{err_pct}%"
+    return None
+
+
 class HealthChecker:
     """Evaluates liveness, readiness, and container draining state."""
 
     def __init__(self):
         self.is_draining = False
+        self._last_readiness: tuple[bool, str | None] | None = None
         self.ces_metrics = RollingMetrics(window_seconds=HEALTH_WINDOW_SECONDS)
         self.genesys_metrics = RollingMetrics(
             window_seconds=HEALTH_WINDOW_SECONDS
         )
 
+    def _emit_readiness_change(
+        self, ready: bool, unhealthy_reason: str | None
+    ) -> None:
+        """Emits `readiness_change` on state transitions (never raises)."""
+        state = (ready, _reason_key(unhealthy_reason))
+        prev = self._last_readiness
+        if state == prev:
+            return
+        self._last_readiness = state
+        if prev is None and ready:
+            return
+        extra = {
+            "log_type": "readiness_change",
+            "connectivity_mode": factory.DEFAULT_MODE,
+            "ready": ready,
+            "unhealthy_reason": unhealthy_reason,
+        }
+        if ready:
+            logger.info("Instance readiness recovered", extra=extra)
+        else:
+            logger.warning("Instance readiness unhealthy", extra=extra)
+
     def set_draining(self, *args) -> None:
-        """Marks container as draining."""
+        """Marks container draining and emits `readiness_change` once."""
         del args
         logger.info(
             "SIGTERM/SIGINT received. Marking container as draining.",
             extra={"log_type": "shutdown"},
         )
         self.is_draining = True
+        self._emit_readiness_change(False, "container_draining")
 
     def record_ces_event(self, latency_ms: float, is_error: bool = False):
         self.ces_metrics.add_event(is_error=is_error, latency_ms=latency_ms)
@@ -144,33 +192,25 @@ class HealthChecker:
 
         return True, stats
 
-    async def evaluate_readiness(self) -> Tuple[bool, Dict]:
+    async def _compute_readiness(self) -> Tuple[bool, Dict]:
+        """Evaluates liveness and CES thresholds without emitting logs."""
         is_live, stats = await self.evaluate_liveness()
-
         ces_stats = self.ces_metrics.get_stats()
-        genesys_stats = self.genesys_metrics.get_stats()
-
         stats["ces_metrics"] = ces_stats
-        stats["genesys_metrics"] = genesys_stats
-
+        stats["genesys_metrics"] = self.genesys_metrics.get_stats()
         if not is_live:
             return False, stats
-
-        # Evaluate CES metrics against thresholds if we have enough samples
-        if ces_stats["sample_count"] >= HEALTH_MIN_SAMPLES:
-            if ces_stats["avg_latency_ms"] > MAX_CES_AVG_LATENCY_MS:
-                avg_ms = ces_stats["avg_latency_ms"]
-                stats["unhealthy_reason"] = f"ces_latency_exceeded_{avg_ms}ms"
-                return False, stats
-
-            if ces_stats["error_rate_pct"] > MAX_CES_ERROR_RATE_PCT:
-                err_pct = ces_stats["error_rate_pct"]
-                stats["unhealthy_reason"] = (
-                    f"ces_error_rate_exceeded_{err_pct}%"
-                )
-                return False, stats
-
+        reason = _check_ces_thresholds(ces_stats)
+        if reason is not None:
+            stats["unhealthy_reason"] = reason
+            return False, stats
         return True, stats
+
+    async def evaluate_readiness(self) -> Tuple[bool, Dict]:
+        """Evaluates readiness and logs `readiness_change` on transitions."""
+        ready, stats = await self._compute_readiness()
+        self._emit_readiness_change(ready, stats.get("unhealthy_reason"))
+        return ready, stats
 
 
 health_checker = HealthChecker()
