@@ -569,3 +569,178 @@ async def test_coordinator_cancel_during_waiter_unwind_propagates():
     result = await _run_waiter_unwind_cancel()
     want = dict(cancelled=True, completed=[], timers=0)
     verify_contract_terms(result, expected=want)
+
+
+def _closed_real_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+    loop.close()
+    return loop
+
+
+def _run_closed_loop_fallback(loop: Any) -> dict[str, Any]:
+    clk = fake_clock.FakeClock()
+    coord, _, done = _make_coord(clk, _CoordOpts(loop=loop))
+    first = coord.on_signal(signal.SIGTERM)
+    second = coord.on_signal(signal.SIGINT)
+    return dict(
+        first=first,
+        second=second,
+        completed=done,
+        drain_started=coord.drain_started,
+        drain_task=coord.drain_task,
+    )
+
+
+async def _gate_then_raise_not_impl(gate: asyncio.Event) -> None:
+    await gate.wait()
+    raise NotImplementedError("stub-drain-boom")
+
+
+def _record_during_and_raise(holder: list[Any], seen: dict[str, Any]) -> None:
+    coord_ref, done_ref = holder[0]
+    seen["during"] = coord_ref.on_signal(signal.SIGINT)
+    seen["before_done"] = list(done_ref)
+    raise RuntimeError("draining-boom")
+
+
+async def _run_on_draining_error() -> dict[str, Any]:
+    clk, holder, seen = fake_clock.FakeClock(), [], {}
+    opts = _CoordOpts(
+        on_draining=lambda: _record_during_and_raise(holder, seen)
+    )
+    coord, _, done = _make_coord(clk, opts)
+    holder.append((coord, done))
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(coord.drain(signal.SIGTERM), timeout=1.0)
+    post = coord.on_signal(signal.SIGINT)
+    return dict(**seen, post=post, completed=done)
+
+
+async def _run_call_stub_error() -> dict[str, Any]:
+    clk, gate = fake_clock.FakeClock(), asyncio.Event()
+    call = _FnCall(lambda: _gate_then_raise_not_impl(gate))
+    coord, _, done = _make_coord(clk, _CoordOpts(calls=(call,)))
+    task = asyncio.create_task(coord.drain(signal.SIGTERM))
+    await _step(clk, 1, 0.0)
+    during, before_done = coord.on_signal(signal.SIGINT), list(done)
+    gate.set()
+    with pytest.raises(NotImplementedError):
+        await asyncio.wait_for(task, timeout=1.0)
+    post = coord.on_signal(signal.SIGINT)
+    return dict(
+        during=during, before_done=before_done, post=post, completed=done
+    )
+
+
+async def _run_signal_parity_case(
+    first_sig: int, dup_sigs: tuple[int, ...]
+) -> dict[str, Any]:
+    clk, loop = fake_clock.FakeClock(), _DeferredLoop()
+    draining_calls, call_done = [], []
+    opts = _CoordOpts(
+        calls=(_FnCall(lambda: _mark_sibling(clk, call_done)),),
+        loop=loop,
+        on_draining=lambda: draining_calls.append(True),
+    )
+    coord, tracker, completed = _make_coord(clk, opts)
+    tracker.try_submit(clk.sleep(0.2), name="hangup_finish")
+    return await _drive_signal_parity(
+        clk,
+        coord,
+        dict(
+            loop=loop,
+            first_sig=first_sig,
+            dup_sigs=dup_sigs,
+            draining_calls=draining_calls,
+            forwarded=completed,
+            call_done=call_done,
+        ),
+    )
+
+
+async def _drive_signal_parity(
+    clk: fake_clock.FakeClock,
+    coord: shutdown.ShutdownCoordinator,
+    ctx_map: dict[str, Any],
+) -> dict[str, Any]:
+    first = coord.on_signal(ctx_map["first_sig"])
+    ctx_map["loop"].flush()
+    await _step(clk, 2, 0.0)
+    dups = [coord.on_signal(sig) for sig in ctx_map["dup_sigs"]]
+    await _step(clk, 2, 0.1)
+    await _step(clk, 1, 0.2)
+    assert coord.drain_task is not None
+    summary = await asyncio.wait_for(coord.drain_task, timeout=1.0)
+    return dict(
+        first=first,
+        dups=dups,
+        draining_count=len(ctx_map["draining_calls"]),
+        call_done=bool(ctx_map["call_done"]),
+        pending_detached=summary.pending_detached_tasks,
+        open_calls=summary.open_calls_count,
+        forwarded=ctx_map["forwarded"],
+    )
+
+
+@pytest.mark.parametrize("loop_factory", [lambda: None, _closed_real_loop])
+def test_coordinator_signal_on_closed_loop_falls_back_to_saved_handler(
+    loop_factory,
+):
+    """Signal arriving on a closed event loop delegates to exit handler."""
+    result = _run_closed_loop_fallback(loop_factory())
+    want = dict(
+        first=True,
+        second=False,
+        completed=[signal.SIGTERM, signal.SIGINT],
+        drain_started=True,
+        drain_task=None,
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_run_on_draining_error, _run_call_stub_error],
+    ids=["runtime_error", "not_implemented_error"],
+)
+@pytest.mark.asyncio
+async def test_coordinator_runs_exit_handler_on_error_and_forwards_signal(
+    runner,
+):
+    """Drain error still runs exit handler; post-drain signals forward."""
+    result = await asyncio.wait_for(runner(), timeout=5.0)
+    want = dict(
+        during=False,
+        before_done=[],
+        post=False,
+        completed=[signal.SIGTERM, signal.SIGINT],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.parametrize(
+    ("first_sig", "dup_sigs"),
+    [
+        (signal.SIGTERM, (signal.SIGTERM, signal.SIGINT)),
+        (signal.SIGINT, (signal.SIGINT, signal.SIGTERM)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_duplicate_signals_ignored_during_drain_and_sigint_parity(
+    first_sig, dup_sigs, log_capture
+):
+    """Duplicate signals during drain are ignored; SIGINT matches SIGTERM."""
+    result = await asyncio.wait_for(
+        _run_signal_parity_case(first_sig, dup_sigs), timeout=5.0
+    )
+    log_capture.verify_events(["instance_shutdown"])
+    want = dict(
+        first=True,
+        dups=[False, False],
+        draining_count=1,
+        call_done=True,
+        pending_detached=0,
+        open_calls=1,
+        forwarded=[first_sig],
+    )
+    verify_contract_terms(result, expected=want, logs=log_capture)
