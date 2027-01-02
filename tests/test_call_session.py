@@ -18,18 +18,21 @@
 
 import asyncio
 import contextlib
+import signal
 import types
 
 import pytest
 import websockets
 from websockets import datastructures as ws_ds
 from websockets import http11 as ws_http11
+from websockets import protocol as ws_protocol
 
 from src import call_session
 from src import detached_tasks
 from src import genesys_ws
 from src import health
 from src import pacer
+from src import shutdown
 from src.backends import base
 from src.backends import ces_websocket
 from tests.fakes import ces_server
@@ -2587,3 +2590,307 @@ async def test_rollover_external_cancel_beats_mid_flush_retry_drains_tail(
     """External cancel beats mid-flush retry; tail drains before ACTIVE."""
     out = await asyncio.wait_for(runner(), 5.0)
     harness.verify_contract_terms(out, expected=want)
+
+
+def _count_aborts(
+    session: call_session.CallSession, *, hang: asyncio.Event | None = None
+) -> list[int]:
+    aborts: list[int] = []
+    orig_abort = session._backend.abort
+
+    async def _wrapped() -> None:
+        aborts.append(1)
+        if hang is not None:
+            await hang.wait()
+        await orig_abort()
+
+    session._backend.abort = _wrapped
+    return aborts
+
+
+def _shutdown_end_summary(
+    session: call_session.CallSession,
+    sock: genesys_peer.FakeGenesysSocket,
+    cap: telemetry.LogCapture,
+) -> dict[str, object]:
+    ends = [e.record for e in cap.events if e.log_type == "call_end"]
+    discs = sock.messages("disconnect")
+    params = discs[0]["parameters"] if discs else {}
+    return dict(
+        state=session.state,
+        disc_n=len(discs),
+        disc_vars=params.get("outputVariables"),
+        end_n=len(ends),
+        end_cause=ends[0].get("cause") if ends else None,
+        end_sys_error=ends[0].get("sys_error") if ends else None,
+    )
+
+
+async def _slow_unwind_task(clk: fake_clock.FakeClock) -> None:
+    try:
+        await clk.sleep(3600.0)
+    except asyncio.CancelledError:
+        await clk.sleep(3.0)
+        raise
+
+
+def _make_shutdown_coord(
+    session: call_session.CallSession, clk: fake_clock.FakeClock
+) -> shutdown.ShutdownCoordinator:
+    reg = shutdown.OpenCallRegistry()
+    reg.register(session)
+    deps = shutdown.ShutdownDeps(
+        open_calls=reg,
+        detached_tasks=detached_tasks.DetachedTaskTracker(clock=clk),
+        on_draining=lambda: None,
+        on_complete=lambda _: None,
+        clock=clk,
+    )
+    return shutdown.ShutdownCoordinator(deps)
+
+
+async def _step_clk(clk: fake_clock.FakeClock, *dts: float) -> None:
+    for dt in dts:
+        for _ in range(5):
+            await clk.sleep(0)
+        await clk.advance(dt)
+
+
+async def _run_slow_unwind_shutdown(cap: telemetry.LogCapture):
+    unreg: list[int] = []
+    session, link, sock, clk = _build_session(
+        setup_path=(_S.ACTIVE,), on_unregister=lambda: unreg.append(1)
+    )
+    aborts = _count_aborts(session)
+    session._listen_task = asyncio.create_task(_slow_unwind_task(clk))
+    await clk.sleep(0)
+    task = asyncio.create_task(
+        _make_shutdown_coord(session, clk).drain(signal.SIGTERM)
+    )
+    await _step_clk(clk, 0.2, 1.0)
+    summary = await asyncio.wait_for(task, timeout=1.0)
+    link._cancel_timed_close()
+    clk.cancel_pending()
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "timed_out": summary.timed_out_calls,
+        "elapsed_s": round(summary.elapsed_s, 2),
+        "aborts": len(aborts),
+        "unreg": len(unreg),
+    }
+
+
+async def _run_non_open_socket_shutdown(cap: telemetry.LogCapture, mode: str):
+    session, _, sock, clk = _build_session(setup_path=(_S.ACTIVE,))
+    aborts = _count_aborts(session)
+    if mode == "drop_during_disconnect":
+        sock.arm_fault("drop_during_disconnect", "before_effect")
+    else:
+        sock.state = ws_protocol.State.CLOSED
+    await asyncio.wait_for(session.shutdown_for_instance_stop(), timeout=1.0)
+    sock.assert_all_faults_fired()
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "elapsed_s": round(clk.now(), 2),
+        "aborts": len(aborts),
+        "timers": clk.pending_timers,
+    }
+
+
+async def _drive_close_wait(
+    session: call_session.CallSession, clk: fake_clock.FakeClock, mode: str
+) -> bool:
+    task = asyncio.create_task(session.shutdown_for_instance_stop())
+    if mode == "early":
+        await _step_clk(clk, 0.05)
+        await asyncio.wait_for(session.hangup(send_closed=True), timeout=1.0)
+        done_before = True
+    else:
+        await _step_clk(clk, 0.99)
+        done_before = task.done()
+        await _step_clk(clk, 0.01)
+    await asyncio.wait_for(task, timeout=1.0)
+    return done_before
+
+
+async def _run_shutdown_close_wait(cap: telemetry.LogCapture, mode: str):
+    session, link, sock, clk = _build_session(setup_path=(_S.ACTIVE,))
+    aborts = _count_aborts(session)
+    done_before = await _drive_close_wait(session, clk, mode)
+    await asyncio.wait_for(session.shutdown_for_instance_stop(), timeout=1.0)
+    link._cancel_timed_close()
+    await clk.sleep(0)
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "done_before": done_before,
+        "elapsed_s": round(clk.now(), 2),
+        "aborts": len(aborts),
+        "timers": clk.pending_timers,
+    }
+
+
+def _stall_genesys_disconnect(
+    sock: genesys_peer.FakeGenesysSocket,
+    entered: asyncio.Event,
+    gate: asyncio.Event,
+) -> None:
+    orig_send = sock.send
+
+    async def _stalled(
+        data: str | bytes, *, timeout_s: float | None = None
+    ) -> None:
+        if isinstance(data, str) and '"disconnect"' in data:
+            entered.set()
+            await gate.wait()
+        await orig_send(data, timeout_s=timeout_s)
+
+    sock.send = _stalled
+
+
+async def _cancel_and_bound_abort(
+    sd_task: asyncio.Task[None], gate: asyncio.Event, clk: fake_clock.FakeClock
+) -> bool:
+    sd_task.cancel()
+    await _step_clk(clk, 0.2)
+    try:
+        await asyncio.wait_for(sd_task, timeout=1.0)
+        return False
+    except asyncio.CancelledError:
+        return True
+    finally:
+        gate.set()
+
+
+def _seed_rolling_audio(
+    session: call_session.CallSession, gate: asyncio.Event
+) -> list[int]:
+    session._rollover_state.active_since_enter = True
+    session._rolling_buffer.append_audio(b"\xff" * 320)
+    return _count_aborts(session, hang=gate)
+
+
+async def _run_cancel_at_cap(cap: telemetry.LogCapture, phase: str):
+    unreg, gate, entered = [], asyncio.Event(), asyncio.Event()
+    session, link, sock, clk = _build_session(
+        setup_path=(_S.ACTIVE, _S.ROLLING),
+        on_unregister=lambda: unreg.append(1),
+    )
+    aborts = _seed_rolling_audio(session, gate)
+    if phase == "before_send":
+        _stall_genesys_disconnect(sock, entered, gate)
+    sd_task = asyncio.create_task(session.shutdown_for_instance_stop())
+    await (entered.wait() if phase == "before_send" else _step_clk(clk, 0.0))
+    cancelled = await _cancel_and_bound_abort(sd_task, gate, clk)
+    link._cancel_timed_close()
+    await clk.sleep(0)
+    return {
+        **_shutdown_end_summary(session, sock, cap),
+        "cancelled": cancelled,
+        "rolling_bytes": session._rolling_buffer.buffered_bytes,
+        "aborts": len(aborts),
+        "unreg": len(unreg),
+        "timers": clk.pending_timers,
+    }
+
+
+@pytest.mark.asyncio
+async def test_shutdown_slow_task_unwind_still_sends_instance_shutdown(
+    log_capture,
+):
+    """Slow call-task unwind is bounded at 0.2 s so disconnect still sends."""
+    out = await _run_slow_unwind_shutdown(log_capture)
+    want = dict(
+        state=_S.CLOSED,
+        disc_n=1,
+        disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        end_n=1,
+        end_cause="instance_shutdown",
+        end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        timed_out=0,
+        elapsed_s=1.2,
+        aborts=1,
+        unreg=1,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+@pytest.mark.parametrize("mode", ["closed_socket", "drop_during_disconnect"])
+@pytest.mark.asyncio
+async def test_shutdown_non_open_socket_skips_sys_error_and_close_wait(
+    log_capture, mode
+):
+    """Non-open or dropped Genesys write skips sys_error and close wait."""
+    out = await _run_non_open_socket_shutdown(log_capture, mode)
+    want = dict(
+        state=_S.CLOSED,
+        disc_n=0,
+        disc_vars=None,
+        end_n=1,
+        end_cause="instance_shutdown",
+        end_sys_error=None,
+        elapsed_s=0.0,
+        aborts=1,
+        timers=0,
+    )
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+_CLOSE_WAIT_CASES = [
+    ("early", dict(done_before=True, elapsed_s=0.05)),
+    ("timeout", dict(done_before=False, elapsed_s=1.0)),
+]
+
+
+@pytest.mark.parametrize(("mode", "extra"), _CLOSE_WAIT_CASES)
+@pytest.mark.asyncio
+async def test_shutdown_close_wait_wakes_early_bounds_1s_idempotent(
+    log_capture, mode, extra
+):
+    """Close wait wakes early on hangup, bounds at 1.0 s, and is idempotent."""
+    out = await _run_shutdown_close_wait(log_capture, mode)
+    want = {
+        "state": _S.CLOSED,
+        "disc_n": 1,
+        "disc_vars": {"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        "end_n": 1,
+        "end_cause": "instance_shutdown",
+        "end_sys_error": base.SYS_ERROR_INSTANCE_SHUTDOWN,
+        "aborts": 1,
+        "timers": 0,
+        **extra,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)
+
+
+_CAP_CANCEL_CASES = [
+    ("before_send", dict(end_sys_error=None, disc_n=0, disc_vars=None)),
+    (
+        "during_wait",
+        dict(
+            end_sys_error=base.SYS_ERROR_INSTANCE_SHUTDOWN,
+            disc_n=1,
+            disc_vars={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("phase", "extra"), _CAP_CANCEL_CASES)
+@pytest.mark.asyncio
+async def test_shutdown_cancel_at_cap_emits_call_end_and_bounds_abort(
+    log_capture, phase, extra
+):
+    """Cap cancel still closes, clears buffer, emits call_end, bounds abort."""
+    out = await _run_cancel_at_cap(log_capture, phase)
+    want = {
+        "state": _S.CLOSED,
+        "end_n": 1,
+        "end_cause": "instance_shutdown",
+        "cancelled": True,
+        "rolling_bytes": 0,
+        "aborts": 1,
+        "unreg": 1,
+        "timers": 0,
+        **extra,
+    }
+    harness.verify_contract_terms(out, expected=want, logs=log_capture)

@@ -94,6 +94,7 @@ _ROLLOVER_OUTCOMES = frozenset(
         base.Outcome.RESTART_WARN,
     }
 )
+_DRAINABLE_ENDING_CAUSES = frozenset({"agent_end", "duration_limit"})
 
 
 def _full_jitter(cap_s: float) -> float:
@@ -321,7 +322,9 @@ class _TeardownState:
       once; `ending_cause` records which journey claimed `ENDING`;
       `ending_drain_done` latches True once draining finishes before
       `disconnect`; `shutdown_preempted` is True only when instance shutdown
-      preempts a drainable `ENDING` call before `disconnect` begins.
+      preempts a drainable `ENDING` call before `disconnect` begins;
+      `shutdown_disconnect_sent` is True only after the `INSTANCE_SHUTDOWN`
+      disconnect was written to an open Genesys socket.
     """
 
     setup_task: asyncio.Task[None] | None = None
@@ -336,6 +339,7 @@ class _TeardownState:
     ending_drain_done: bool = False
     shutdown_started: bool = False
     shutdown_preempted: bool = False
+    shutdown_disconnect_sent: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1947,6 +1951,121 @@ class CallSession:
         if not self._genesys.disconnect_initiated:
             await self._genesys.send_disconnect("error", info=info)
 
+    async def shutdown_for_instance_stop(self) -> None:
+        """Drains call with `INSTANCE_SHUTDOWN`, logs `call_end`, and aborts.
+
+        Contract: inputs none; outputs None; allowed paths `OPENING|ACTIVE|
+        ROLLING -> ENDING -> CLOSED` or preempts drainable `ENDING`
+        (`agent_end` or `duration_limit`) before `disconnect` (skips
+        `backend_error`, `HANGING_UP`, `CLOSED`, post-`disconnect`, or
+        post-close); effects bounded `INSTANCE_SHUTDOWN` disconnect, <= 1 s
+        clock wait, and in `finally:` (even on cancellation at the per-call
+        drain cap) closes state, unregisters, emits single
+        `call_end(instance_shutdown)`, and runs `backend.abort()` bounded by
+        `SHUTDOWN_ABORT_TIMEOUT_S`; idempotent; errors `CancelledError` or
+        `NotImplementedError` on stubs.
+        """
+        if not self._begin_shutdown():
+            return
+        sys_error: str | None = None
+        try:
+            await self._cancel_tasks_for_shutdown()
+            sys_error = await self._disconnect_shutdown_if_open()
+            if sys_error is not None:
+                await _wait_event_with_clock(
+                    self._teardown.genesys_closed,
+                    SHUTDOWN_CLOSE_WAIT_S,
+                    self._clock,
+                )
+        finally:
+            await self._finalize_shutdown_call(sys_error)
+
+    async def _disconnect_shutdown_if_open(self) -> str | None:
+        """Sends bounded `INSTANCE_SHUTDOWN` disconnect unless caller closed."""
+        if self._teardown.genesys_closed.is_set():
+            return None
+        won = await _await_within_clock(
+            self._send_instance_shutdown_if_owed(),
+            SHUTDOWN_DISCONNECT_SEND_TIMEOUT_S,
+            self._clock,
+        )
+        # A send that returned early or swallowed a drop doesn't count.
+        sent = won and self._teardown.shutdown_disconnect_sent
+        return base.SYS_ERROR_INSTANCE_SHUTDOWN if sent else None
+
+    async def _finalize_shutdown_call(self, sys_error: str | None) -> None:
+        """Closes shutdown call, emits `call_end`, and bounds `abort()`."""
+        self._cancel_rollover_nowait()
+        self._close_call(
+            CallEndRecord(cause="instance_shutdown", sys_error=sys_error)
+        )
+        await _await_within_clock(
+            self._backend.abort(), SHUTDOWN_ABORT_TIMEOUT_S, self._clock
+        )
+
+    def _is_preemptible_ending(self) -> bool:
+        """Returns True when an `ENDING` call is still draining pre-close."""
+        return (
+            self._teardown.ending_cause in _DRAINABLE_ENDING_CAUSES
+            and not self._teardown.ending_drain_done
+        )
+
+    def _is_owed_shutdown_disconnect(self) -> bool:
+        """Returns whether this call still owes `INSTANCE_SHUTDOWN`."""
+        if self._state in (CallState.HANGING_UP, CallState.CLOSED):
+            return False
+        if (
+            self._state is CallState.ENDING
+            and not self._is_preemptible_ending()
+        ):
+            return False
+        return (
+            not self._genesys.disconnect_initiated
+            and not self._teardown.genesys_closed.is_set()
+        )
+
+    def _begin_shutdown(self) -> bool:
+        """Atomically claims shutdown ownership; False if not owed."""
+        if (
+            self._teardown.shutdown_started
+            or not self._is_owed_shutdown_disconnect()
+        ):
+            return False
+        self._teardown.shutdown_started = True
+        if self._state is CallState.ENDING:
+            self._teardown.shutdown_preempted = True
+            self._teardown.ending_cause = "instance_shutdown"
+            return True
+        return self._claim_ending("instance_shutdown")
+
+    async def _cancel_tasks_for_shutdown(self) -> None:
+        """Cancels setup, drain, rollover, timer, listen, and silence tasks."""
+        self._rollover_state.pending = None
+        await self._pacer.stop()
+        await _cancel_tasks_within_clock(
+            (
+                self._teardown.setup_task,
+                self._teardown.drain_task,
+                self._rollover_state.flush_task,
+                self._rollover_state.task,
+                self._teardown.duration_task,
+                self._listen_task,
+                self._silence_task,
+            ),
+            SHUTDOWN_TASK_UNWIND_S,
+            self._clock,
+        )
+        self._clear_rolling_buffer()
+
+    async def _send_instance_shutdown_if_owed(self) -> None:
+        """Sends the owed shutdown `disconnect`; flags it once written."""
+        sent = await self._genesys.send_disconnect(
+            "completed",
+            output_variables={"SYS_ERROR": base.SYS_ERROR_INSTANCE_SHUTDOWN},
+        )
+        if sent:
+            self._teardown.shutdown_disconnect_sent = True
+
     async def close(self) -> None:
         """Stops audio, cancels tasks and closes the backend; idempotent."""
         if self._closed:
@@ -2047,6 +2166,39 @@ async def _await_within_clock(
     finally:
         await _cleanup_clock_tasks((work, timer), discard_first=not work_won)
     return _resolve_clock_race(work, timer, work_won=work_won)
+
+
+async def _wait_event_with_clock(
+    event: asyncio.Event, timeout_s: float, clock: base.Clock
+) -> bool:
+    """Waits for `event` up to `timeout_s` on `clock`; returns whether set."""
+    if event.is_set() or timeout_s <= 0.0:
+        return event.is_set()
+    waiter = asyncio.create_task(event.wait())
+    timer = asyncio.create_task(clock.sleep(timeout_s))
+    try:
+        await asyncio.wait((waiter, timer), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await _cancel_tasks((waiter, timer))
+        _reraise_timer_error(timer)
+    return event.is_set()
+
+
+async def _cancel_tasks_within_clock(
+    tasks: tuple[asyncio.Task[Any] | None, ...],
+    timeout_s: float,
+    clock: base.Clock,
+) -> None:
+    """Cancels live non-current `tasks`; awaits their exit up to `timeout_s`."""
+    current = asyncio.current_task()
+    live = [t for t in tasks if t is not None and t is not current]
+    live = [t for t in live if not t.done()]
+    for task in live:
+        task.cancel()
+    if live:
+        await _await_within_clock(asyncio.wait(live), timeout_s, clock)
+    for task in live:
+        _consume_discarded_task(task)
 
 
 async def _cancel_tasks(tasks: tuple[asyncio.Task[Any] | None, ...]) -> None:
