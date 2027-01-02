@@ -25,11 +25,14 @@ from typing import Any
 
 import pytest
 
+from src import auth
 from src import call_session
 from src import detached_tasks
+from src import health
 from src import main
 from src import shutdown
 from tests.fakes import clock as fake_clock
+from tests.fakes import starlette_ws
 from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
 from tests.fakes.harness import verify_log_absent
@@ -999,4 +1002,126 @@ async def test_coordinator_runs_background_stop_hook_within_remaining_budget(
 ):
     """Auth stop fires before detached drain; transport close fits budget."""
     result = await asyncio.wait_for(runner(), timeout=5.0)
+    verify_contract_terms(result, expected=want)
+
+
+def _upgrade_summary(
+    ws: starlette_ws.FakeStarletteWebSocket,
+    cap: telemetry.LogCapture,
+) -> dict[str, Any]:
+    rejected = [
+        (
+            ev.level,
+            ev.record.get("reason"),
+            ev.record.get("connectivity_mode"),
+        )
+        for ev in cap.events
+        if ev.log_type == "upgrade_rejected"
+    ]
+    return dict(
+        accepted=ws.accepted,
+        closed=ws.closed,
+        warnings=sum(1 for ev in cap.events if ev.level == "WARNING"),
+        errors=sum(1 for ev in cap.events if ev.level == "ERROR"),
+        call_ends=sum(1 for ev in cap.events if ev.log_type == "call_end"),
+        connection_starts=sum(
+            1 for ev in cap.events if ev.log_type == "connection_start"
+        ),
+        rejected=rejected,
+    )
+
+
+def _setup_upgrade_env(
+    monkeypatch: pytest.MonkeyPatch, *, draining: bool, auth_ok: bool
+) -> None:
+    checker = health.HealthChecker()
+    if draining:
+        checker.set_draining()
+    monkeypatch.setattr(main, "health_checker", checker)
+
+    async def _fake_token() -> str:
+        if not auth_ok:
+            raise RuntimeError("token-unavailable")
+        return "tok-1"
+
+    monkeypatch.setattr(auth.auth_provider, "get_token", _fake_token)
+
+
+async def _run_upgrade_rejection(
+    monkeypatch: pytest.MonkeyPatch, *, draining: bool, auth_ok: bool
+) -> dict[str, Any]:
+    _setup_upgrade_env(monkeypatch, draining=draining, auth_ok=auth_ok)
+    ws = starlette_ws.FakeStarletteWebSocket()
+    ws.push_disconnect()
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        await asyncio.wait_for(main.websocket_endpoint(ws), timeout=1.0)
+        return _upgrade_summary(ws, cap)
+    finally:
+        cap.detach()
+
+
+async def _run_invalid_reject_reason() -> dict[str, Any]:
+    ws, raised = starlette_ws.FakeStarletteWebSocket(), False
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        try:
+            await asyncio.wait_for(
+                main._reject_upgrade(ws, "unknown"), timeout=1.0
+            )
+        except ValueError:
+            raised = True
+        return dict(
+            raised=raised,
+            closed=ws.closed,
+            warnings=sum(1 for ev in cap.events if ev.level == "WARNING"),
+            errors=sum(1 for ev in cap.events if ev.level == "ERROR"),
+        )
+    finally:
+        cap.detach()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_rejected_1013_with_log_while_draining(monkeypatch):
+    """Draining instance rejects upgrades with 1013 and upgrade_rejected."""
+    result = await _run_upgrade_rejection(
+        monkeypatch, draining=True, auth_ok=True
+    )
+    want = dict(
+        accepted=False,
+        closed=[(1013, "Service Unavailable")],
+        warnings=1,
+        errors=0,
+        call_ends=0,
+        connection_starts=0,
+        rejected=[("WARNING", "container_draining", "ces")],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_rejected_1013_with_log_on_auth_health_failure(
+    monkeypatch,
+):
+    """Auth health failure rejects upgrades with 1013 and upgrade_rejected."""
+    result = await _run_upgrade_rejection(
+        monkeypatch, draining=False, auth_ok=False
+    )
+    want = dict(
+        accepted=False,
+        closed=[(1013, "Service Unavailable")],
+        warnings=1,
+        errors=0,
+        call_ends=0,
+        connection_starts=0,
+        rejected=[("WARNING", "auth_health_failed", "ces")],
+    )
+    verify_contract_terms(result, expected=want)
+
+
+@pytest.mark.asyncio
+async def test_reject_upgrade_validates_reason_before_closing():
+    """Unsupported rejection reason raises ValueError before close or log."""
+    result = await _run_invalid_reject_reason()
+    want = dict(raised=True, closed=[], warnings=0, errors=0)
     verify_contract_terms(result, expected=want)

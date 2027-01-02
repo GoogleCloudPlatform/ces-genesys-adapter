@@ -15,6 +15,7 @@
 """Tests for the FastAPI adapter, Genesys close handling and auth logging."""
 
 import asyncio
+import base64
 import dataclasses
 import signal
 from typing import Any
@@ -33,8 +34,10 @@ from src import health
 from src import main
 from src import settings as settings_lib
 from src import shutdown
+from tests.fakes import starlette_ws
 from tests.fakes import telemetry
 from tests.fakes.harness import verify_contract_terms
+from tests.fakes.harness import verify_log_absent
 
 
 def _disconnect_message(code: int, reason: str) -> dict[str, object]:
@@ -510,6 +513,177 @@ async def test_set_draining_emits_readiness_change_once_no_probe_repeat(
         after_probe=ev,
     )
     verify_contract_terms(result, expected=want)
+
+
+def _make_stateful_app() -> FastAPI:
+    test_app = FastAPI()
+    test_app.state.open_calls = shutdown.OpenCallRegistry()
+    test_app.state.detached_tasks = detached_tasks.DetachedTaskTracker()
+    return test_app
+
+
+@dataclasses.dataclass(frozen=True)
+class _AuthEnvConfig:
+    api_key: str
+    secret: str = ""
+    unredacted: bool = False
+
+
+def _setup_auth_env(
+    monkeypatch: pytest.MonkeyPatch, cfg: _AuthEnvConfig
+) -> None:
+    monkeypatch.setattr(main, "health_checker", health.HealthChecker())
+
+    async def _ok_token() -> str:
+        return "tok-ok"
+
+    monkeypatch.setattr(auth.auth_provider, "get_token", _ok_token)
+    patched = dataclasses.replace(
+        settings_lib.settings,
+        genesys_api_key=cfg.api_key,
+        genesys_client_secret=cfg.secret,
+        log_unredacted_data=cfg.unredacted,
+    )
+    monkeypatch.setattr(auth, "settings", patched)
+    monkeypatch.setattr(settings_lib, "settings", patched)
+
+
+def _invalid_auth_headers(
+    case: str, expected_key: str, bad_key: str
+) -> tuple[dict[str, str], str]:
+    bad_sig = "BAD-SIGNATURE-CANARY"
+    if case == "bad_api_key":
+        return {"x-api-key": bad_key}, bad_sig
+    return (
+        {
+            "x-api-key": expected_key,
+            "host": "adapter.example.test",
+            "Signature-Input": (
+                'sig1=("@request-target" "@authority");keyid="k"'
+            ),
+            "Signature": f"sig1=:{bad_sig}:",
+        },
+        bad_sig,
+    )
+
+
+async def _run_invalid_auth_case(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> tuple[dict[str, Any], telemetry.LogCapture, tuple[str, ...]]:
+    secret_b64 = base64.b64encode(b"CLIENT-SECRET-CANARY-BYTES").decode("ascii")
+    expected_key, bad_key = "EXPECTED-API-KEY-CANARY", "WRONG-API-KEY-CANARY"
+    _setup_auth_env(
+        monkeypatch, _AuthEnvConfig(expected_key, secret_b64, unredacted=True)
+    )
+    headers, bad_sig = _invalid_auth_headers(case, expected_key, bad_key)
+    ws = _make_auth_ws(headers)
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        await asyncio.wait_for(main.websocket_endpoint(ws), timeout=1.0)
+        return (
+            dict(
+                accepted=ws.accepted,
+                closed=ws.closed,
+                auth_errors=sum(
+                    1 for ev in cap.events if ev.log_type == "auth_error"
+                ),
+                connection_starts=sum(
+                    1 for ev in cap.events if ev.log_type == "connection_start"
+                ),
+            ),
+            cap,
+            (expected_key, bad_key, secret_b64, bad_sig),
+        )
+    finally:
+        cap.detach()
+
+
+def _make_auth_ws(
+    headers: dict[str, str],
+) -> starlette_ws.FakeStarletteWebSocket:
+    ws = starlette_ws.FakeStarletteWebSocket(
+        starlette_ws.StarletteWSConfig(
+            app=_make_stateful_app(), headers=headers
+        )
+    )
+    ws.push_disconnect()
+    return ws
+
+
+async def _run_rotated_key_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], telemetry.LogCapture, tuple[str, str]]:
+    old_key, new_key = "PRIOR-API-KEY-CANARY", "ROTATED-API-KEY-CANARY"
+    _setup_auth_env(monkeypatch, _AuthEnvConfig(old_key))
+    ws_first = _make_auth_ws({"x-api-key": old_key})
+    ws_replay = _make_auth_ws({"x-api-key": old_key})
+    cap = telemetry.LogCapture("src").attach()
+    try:
+        await asyncio.wait_for(main.websocket_endpoint(ws_first), timeout=1.0)
+        monkeypatch.setattr(
+            auth,
+            "settings",
+            dataclasses.replace(auth.settings, genesys_api_key=new_key),
+        )
+        await asyncio.wait_for(main.websocket_endpoint(ws_replay), timeout=1.0)
+        return (
+            dict(
+                first_accepted=ws_first.accepted,
+                replay_accepted=ws_replay.accepted,
+                replay_closed=ws_replay.closed,
+                auth_errors=sum(
+                    1 for ev in cap.events if ev.log_type == "auth_error"
+                ),
+                connection_starts=sum(
+                    1 for ev in cap.events if ev.log_type == "connection_start"
+                ),
+            ),
+            cap,
+            (old_key, new_key),
+        )
+    finally:
+        cap.detach()
+
+
+def _verify_secrets_absent(
+    cap: telemetry.LogCapture, secrets: tuple[str, ...]
+) -> None:
+    for secret in secrets:
+        verify_log_absent(cap, text=secret)
+
+
+@pytest.mark.parametrize("case", ["bad_api_key", "bad_signature"])
+@pytest.mark.asyncio
+async def test_invalid_api_key_or_signature_rejected_before_accept(
+    monkeypatch, case
+):
+    """Bad API key or HMAC rejects 1008 before accept without secret logs."""
+    result, cap, secrets = await _run_invalid_auth_case(monkeypatch, case)
+    want = dict(
+        accepted=False,
+        closed=[(1008, "Unauthorized")],
+        auth_errors=1,
+        connection_starts=0,
+    )
+    verify_contract_terms(result, expected=want, logs=cap)
+    _verify_secrets_absent(cap, secrets)
+
+
+@pytest.mark.asyncio
+async def test_rotated_api_key_rechecked_per_connection_rejects_prior_key(
+    monkeypatch,
+):
+    """Replaying a rotated-out API key closes 1008 before accept."""
+    result, cap, secrets = await _run_rotated_key_case(monkeypatch)
+    want = dict(
+        first_accepted=True,
+        replay_accepted=False,
+        replay_closed=[(1008, "Unauthorized")],
+        auth_errors=1,
+        connection_starts=1,
+    )
+    verify_contract_terms(result, expected=want, logs=cap)
+    _verify_secrets_absent(cap, secrets)
 
 
 if __name__ == "__main__":
